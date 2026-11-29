@@ -1,9 +1,9 @@
 # -*- coding: utf-8 -*-
 """
-박스권 + 거래량 증가 종목 텔레그램 알림 (GitHub Actions용)
+박스권 + 거래대금 증가 종목 텔레그램 알림 (GitHub Actions용)
 데이터 출처 : 1순위 네이버 증권 (m.stock.naver.com 공개 JSON 주소, 비공식)
               2순위(백업) 한국거래소 KRX 정보데이터시스템 (pykrx 라이브러리, KRX 회원 ID/PW 필요)
-  - 종목 목록 : 시가총액 순위 (ETF/ETN/레버리지/인버스/스팩/리츠 제외)
+  - 종목 목록 : 시장별 시가총액 상위 400 + 전체 우선주 추가 (ETF/ETN/레버리지/인버스/스팩/리츠 제외)
   - 종가/거래량/기관 순매수량
   - DATA_SOURCE: auto(네이버 실패 시 KRX 전환) / naver / krx
 알림 : 조건 1, 2, 3 각각 별도의 텔레그램 표 이미지 (기관 순매수 큰 순, 실패 시 글자 메시지로 대체)
@@ -31,9 +31,9 @@ import pandas as pd
 WINDOW = 20             # 분석 기간 (거래일)
 BOX_MAX_RANGE = 0.20    # 박스권: 20일 종가 (최고-최저)/최저 가 20% 이하
 
-COND1_RATIO = 0.30      # 조건1: 후반10일 평균 거래량이 전반10일 평균보다 30% 이상 증가
-COND2_STREAK = 6        # 조건2: 전일 대비 거래량이 '중간에 끊기지 않고' 연속 증가한 일수
-COND3_MULT = 2.0        # 조건3: 20일 평균 거래량의 2배 이상 터진 날이
+COND1_RATIO = 0.30      # 조건1: 후반10일 평균 거래대금이 전반10일 평균보다 30% 이상 증가
+COND2_STREAK = 6        # 조건2: 전일 대비 거래대금이 '중간에 끊기지 않고' 연속 증가한 일수
+COND3_MULT = 2.0        # 조건3: 20일 평균 거래대금의 2배 이상 터진 날이
 COND3_COUNT = 3         #        3회 이상
 
 MA_PERIOD = 60          # 이동평균선 기간
@@ -45,10 +45,10 @@ PULLBACK_BOX_MAX = 33       # 박스 위치 33% 이하(하단)
 PULLBACK_SPIKE_UP_MIN = 2   # 급증일 중 종가가 전일보다 오른 날 2일 이상
 PULLBACK_MA_GAP = 3.0       # 종가가 60일선 대비 ±3% 이내
 
-BASIS_MODE = "both"     # 조건 판정 기준: both(거래량·거래대금 나란히 비교) / volume(거래량만) / value(거래대금만)
+BASIS_MODE = "value"    # 조건1·2·3은 거래대금만 판정, 거래량은 조회·표시 자료로만 사용
 MIN_AVG_VALUE_EOK = 30  # 유동성 필터: 20일 평균 일 거래대금이 이 값(억원) 미만이면 제외 (0이면 끔)
 USE_INSTITUTION = True  # True: 기관 20일 누적 순매수량이 플러스인 종목만
-PER_MARKET_COUNT = 400  # 코스피/코스닥 각각 시가총액 상위 몇 종목을 검사할지
+PER_MARKET_COUNT = 400  # 코스피/코스닥 각각 시가총액 상위 몇 종목을 검사할지 (우선주는 이 외에 추가)
 MAX_PER_CONDITION = 30  # 조건별 메시지에 표시할 최대 종목 수
 REQUEST_GAP = 0.3       # 요청 간격(초) - 너무 빠르면 차단될 수 있음
 
@@ -116,6 +116,27 @@ def is_excluded(name, type_text=""):
     if n.startswith(tuple(p.upper() for p in EXCLUDE_PREFIX)):
         return True
     return any(w.upper() in n for w in EXCLUDE_WORD)
+
+
+def is_preferred_share(name):
+    """우선주 이름: 삼성전자우, 현대차2우B, 미래에셋증권2우B 등."""
+    return bool(re.search(r"(?:[1-9]?우(?:[A-Z])?|우선)$", str(name).strip(), re.IGNORECASE))
+
+
+def krx_preferred_codes(latest, market):
+    """KRX 시장 전체의 우선주를 일괄 조회. API 실패 시 기존 상위 종목은 유지."""
+    try:
+        from pykrx.website import krx
+        names = krx.get_market_ticker_and_name(latest, market)
+        if names is None or not hasattr(names, "items") or len(names) == 0:
+            raise ValueError("우선주 종목명 목록이 비어 있음")
+        return [str(code) for code, name in names.items()
+                if CODE_RE.fullmatch(str(code)) and is_preferred_share(name)
+                and not is_excluded(name)]
+    except Exception as exc:
+        print(f"[KRX] {market} 전체 우선주 목록 조회 불가: {type(exc).__name__}"
+              " (기존 시가총액 상위 종목 안의 우선주는 계속 포함)")
+        return []
 
 
 # ---------------------------------------------------------------- 공통 도우미
@@ -220,7 +241,29 @@ def get_universe():
                 if cap_raw is not None:
                     RAW_CAPS[code] = to_num(cap_raw)
                 stocks.append((code, name))
-    print(f"ETF/레버리지/스팩/리츠 등 제외: {skipped}개")
+    # 시총 상위 400 밖의 우선주도 추가 (기존 보통주 대상은 그대로 유지)
+    preferred_added = 0
+    for market in ("KOSPI", "KOSDAQ"):
+        for page in range(pages + 1, 26):
+            data = get_json(f"{M_BASE}/api/stocks/marketValue/{market}"
+                            f"?page={page}&pageSize=100")
+            lst = find_list(data) if data is not None else []
+            if not lst:
+                break
+            for d in lst:
+                code = str(pick(d, ["itemCode", "stockCode", "code", "symbolCode"]) or "")
+                name = str(pick(d, ["stockName", "itemName", "name"]) or code)
+                tp = str(pick(d, ["stockEndType", "stockType", "endType", "typeCode"]) or "")
+                if (not CODE_RE.fullmatch(code) or code in seen
+                        or not is_preferred_share(name) or is_excluded(name, tp)):
+                    continue
+                seen.add(code)
+                cap_raw = pick(d, ["marketValue", "marketCap", "marketCapitalization", "marketSum"])
+                if cap_raw is not None:
+                    RAW_CAPS[code] = to_num(cap_raw)
+                stocks.append((code, name))
+                preferred_added += 1
+    print(f"ETF/레버리지/스팩/리츠 등 제외: {skipped}개, 추가 우선주: {preferred_added}개")
     return stocks
 
 
@@ -479,7 +522,11 @@ def krx_collect(stock):
             sub = panels[latest]
             sub = sub[sub["mkt"] == m].sort_values("val", ascending=False)
             codes = list(sub.index[:PER_MARKET_COUNT])
-        universe += codes
+        preferred = krx_preferred_codes(latest, m)
+        available = set(panels[latest].index)
+        extra = [code for code in preferred if code in available and code not in codes]
+        print(f"[KRX] {m}: 시가총액 상위 {len(codes)}개 + 추가 우선주 {len(extra)}개")
+        universe += codes + extra
 
     close_df = pd.DataFrame({d: panels[d]["close"] for d in ds})
     vol_df = pd.DataFrame({d: panels[d]["vol"] for d in ds})
@@ -691,10 +738,13 @@ def analyze_rows(code, name, d21):
     if MIN_AVG_VALUE_EOK > 0 and avg_val < MIN_AVG_VALUE_EOK:
         return None, "ok", last_date
 
-    # 거래량·거래대금 두 기준을 각각 계산 (판정에 쓰는 기준은 BASIS_MODE 로 선택)
-    mv, ma_ = basis_metrics(d21["vol"]), basis_metrics(d21["val"])
-    hv = basis_hits(mv) if BASIS_ON["vol"] else []
-    ha = basis_hits(ma_) if BASIS_ON["val"] else []
+    # 조건①②③은 거래대금 기준으로만 판정한다.
+    # 거래량은 원시 자료/장중 참고값으로 유지하며 스크리닝 기준으로 계산하지 않는다.
+    mv = {"ratio": float("nan"), "streak": 0, "spikes": 0,
+          "mask": np.zeros(WINDOW, dtype=bool)}
+    ma_ = basis_metrics(d21["val"])
+    hv = []
+    ha = basis_hits(ma_)
     hits = sorted(set(hv + ha))
     if not hits:
         return None, "ok", last_date
@@ -1179,7 +1229,7 @@ def send_condition_messages(results, total, nodata, base_date, source_label=""):
                 footer.append(f"⚠ 자료 미흡/수집 실패 제외: {nodata}개")
             if NOTES_EXTRA["provisional"]:
                 footer.append("※ " + NOTES_EXTRA["provisional"])
-            footer.append(f"※ 판정 기준: {BASIS_TXT} (한쪽이라도 통과하면 표시) / 20일 평균 거래대금 "
+            footer.append(f"※ 판정 기준: {BASIS_TXT}만 검토 / 20일 평균 거래대금 "
                           f"{MIN_AVG_VALUE_EOK:g}억 미만 종목 제외 / ETF·레버리지·스팩·리츠 제외\n"
                           f"※ 거래대금: {value_src_text()}\n"
                           "※ 투자 판단과 책임은 본인에게 있습니다.")
@@ -1321,7 +1371,7 @@ def render_condition_image(k, chunk, start_rank, n_items, n_hidden, total, nodat
     head2(R_PRICE, "현재가", "(원)", "right")
     head2(R_INST, "기관 20일", "(억)", "right", RED)
     head2(C_STK, "기관 연속", "순매수", "center")
-    head2(R_VOL, "거래량", sub, "right")
+    head2(R_VOL, "박스폭", "(%)", "right")
     head2(R_VAL, "거래대금", sub, "right")
     head2(R_BOXP, "박스 위치", "(0%=하단)", "right")
     head2(C_MA, "60일선", "(20일 변화)", "center")
@@ -1386,16 +1436,13 @@ def render_condition_image(k, chunk, start_rank, n_items, n_hidden, total, nodat
         else:
             put(C_STK, cy, stxt, f_body, GRAY, "center")
 
-        # 거래량·거래대금 지표: 통과한 기준은 빨강 알약, 미통과는 회색 글씨
-        for x, basis in ((R_VOL, "vol"), (R_VAL, "val")):
-            if not BASIS_ON[basis]:
-                put(x, cy, "–", f_body, GRAY, "right")
-                continue
-            txt, ok = metric_of(r, basis, k)
-            if ok:
-                draw_pill(d, txt, f_bold, x, cy, WHITE, RED, "right", padx=11)
-            else:
-                put(x, cy, txt, f_body, GRAY, "right")
+        # '거래량' 열 대신 박스폭 표시, 세 조건의 판정은 거래대금만 사용
+        put(R_VOL, cy, f"{r['box']:.1f}%", f_body, INK, "right")
+        txt, ok = metric_of(r, "val", k)
+        if ok:
+            draw_pill(d, txt, f_bold, R_VAL, cy, WHITE, RED, "right", padx=11)
+        else:
+            put(R_VAL, cy, txt, f_body, GRAY, "right")
 
         # 박스 위치: 상단은 빨강, 하단은 파랑으로 굵게
         lab = box_label(r["box_pos"])
@@ -2436,11 +2483,11 @@ def run_probe():
 
 # ---------------------------------------------------------------- 실행
 SEND_MORNING = (7, 50)   # 오전 전송 시각 (한국시간)
-SEND_EVENING = (18, 50)  # 오후 전송 시각 (한국시간) - 11/9 실측: KRX 는 17시에도 당일 자료 도착, 네이버는 18:47에도 미도착
+SEND_EVENING = (19, 0)   # 오후 19:00부터 텔레그램 발송 시작 (18:25부터 미리 검색·분석)
 
 
 def wait_until_send_time():
-    """계산을 먼저 끝내 두고, 정해진 시각(오후 18:50)까지 기다렸다가 전송.
+    """계산을 먼저 끝내 두고, 오후 19:00부터 전송.
     이미 그 시각이 지났으면 기다리지 않고 바로 전송. 수동 실행(FORCE)은 바로 전송."""
     if FORCE:
         return
