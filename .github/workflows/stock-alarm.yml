@@ -1,13 +1,12 @@
-
 name: Stock Alarm
 
 on:
   schedule:
-    # 한국시간 오전 11:30
+    # 매주 월~금 한국시간 11:30 (UTC 02:30)
     - cron: '30 2 * * 1-5'
-    # 한국시간 오후 18:50
-    - cron: '50 9 * * 1-5'
-
+    # 매주 월~금 한국시간 18:25 (UTC 09:25) GitHub Actions 미리 실행
+    # 프로그램은 KRX 조회·분석을 끝내고 한국시간 19:00부터 텔레그램 발송
+    - cron: '25 9 * * 1-5'
   workflow_dispatch:
     inputs:
       mode:
@@ -19,6 +18,21 @@ on:
           - probe
           - main
           - intraday
+      data_source:
+        description: 'auto / krx / naver / naver_first'
+        type: choice
+        required: true
+        default: auto
+        options:
+          - auto
+          - krx
+          - naver
+          - naver_first
+      force:
+        description: '휴장/전송시각 점검 생략 (수동 테스트용)'
+        type: boolean
+        required: false
+        default: false
 
 permissions:
   contents: write
@@ -31,31 +45,31 @@ jobs:
   stock-alarm:
     runs-on: ubuntu-latest
     timeout-minutes: 120
-
     env:
       TZ: Asia/Seoul
       TG_TOKEN: ${{ secrets.TG_TOKEN }}
       TG_CHAT_ID: ${{ secrets.TG_CHAT_ID }}
       KRX_ID: ${{ secrets.KRX_ID }}
       KRX_PW: ${{ secrets.KRX_PW }}
-      DATA_SOURCE: auto
+      DATA_SOURCE: ${{ github.event_name == 'workflow_dispatch' && inputs.data_source || 'auto' }}
+      FORCE: ${{ github.event_name == 'workflow_dispatch' && inputs.force && 'true' || 'false' }}
 
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
-
+        with:
+          persist-credentials: true
       - name: Setup Python
         uses: actions/setup-python@v5
         with:
           python-version: '3.11'
-
+          cache: pip
       - name: Install Korean fonts
         run: sudo apt-get update -qq && sudo apt-get install -y -qq fonts-nanum fonts-noto-cjk
-
       - name: Install dependencies
         run: python -m pip install -r requirements.txt
-
-      - name: Select scan mode
+      - name: Select run mode
+        shell: bash
         env:
           EVENT_NAME: ${{ github.event_name }}
           EVENT_SCHEDULE: ${{ github.event.schedule }}
@@ -63,25 +77,25 @@ jobs:
         run: |
           if [ "$EVENT_NAME" = "workflow_dispatch" ]; then
             echo "MODE=${MANUAL_MODE:-probe}" >> "$GITHUB_ENV"
-          elif [ "$EVENT_SCHEDULE" = "30 2 * * 1-5" ]; then
-            echo "MODE=intraday" >> "$GITHUB_ENV"
+          elif [ "$EVENT_SCHEDULE" = '30 2 * * 1-5' ]; then
+            echo 'MODE=intraday' >> "$GITHUB_ENV"
           else
-            echo "MODE=main" >> "$GITHUB_ENV"
+            echo 'MODE=main' >> "$GITHUB_ENV"
           fi
-
       - name: Run Stock Alarm
+        shell: bash
         run: |
           if [ -f stock-alarm/stock_alarm.py ]; then
             python stock-alarm/stock_alarm.py
           elif [ -f stock_alarm.py ]; then
             python stock_alarm.py
           else
-            echo 'ERROR: stock-alarm/stock_alarm.py 파일이 없습니다.' >&2
+            echo 'ERROR: stock_alarm.py 파일이 없습니다.' >&2
             exit 1
           fi
-
-      - name: Save history
-        if: success()
+      - name: Commit history files
+        if: always()
+        shell: bash
         run: |
           if [ -d history ]; then
             git config user.name 'github-actions[bot]'
