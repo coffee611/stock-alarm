@@ -63,9 +63,14 @@ PER_MARKET_COUNT = 400  # 코스피/코스닥 각각 시가총액 상위 몇 종
 MAX_PER_CONDITION = 30  # 조건별 메시지에 표시할 최대 종목 수
 REQUEST_GAP = 0.3       # 요청 간격(초) - 너무 빠르면 차단될 수 있음
 
-SEND_PERFORMANCE = False  # 저녁 성과 요약 메시지 전송 여부 (False 여도 history/alerts.csv 기록은 계속 쌓임)
+SEND_PERFORMANCE = False  # 구형 장문 성과보고는 비활성 상태 유지
+SEND_WEEKLY_PERFORMANCE = True  # 매주 금요일 저녁, 기존 검색 알림 전송 후 3그룹 성과 요약 발송
+WEEKLY_LOOKBACK_DAYS = 180   # 최근 180일의 최초 신호를 5/10/20거래일 성과 비교에 사용
+WEEKLY_COOLDOWN_SESSIONS = 20  # 동일 종목·동일 그룹에서 20거래일 이내 반복 신호 제외
+WEEKLY_MIN_RELIABLE = 30   # 각 기간별 표본이 30건 미만이면 참고용으로 표시
+WEEKLY_PATH = "history/weekly_performance.csv"  # 전송 완료 보고서/9개 지표 저장 및 중복 발송 방지
 HISTORY_PATH = "history/alerts.csv"  # 성과 기록 파일
-MIN_SAMPLE = 5          # 성과 통계를 보여주기 위한 최소 표본 수
+MIN_SAMPLE = 5          # 기존 장문 성과통계용 최소 표본 수
 # =====================================================================
 
 TG_TOKEN = os.environ.get("TG_TOKEN", "")
@@ -956,7 +961,7 @@ HIST_COLS = ["base_date", "code", "name", "conds", "n_conds", "close", "box_pos"
              "pullback2", "basis", "conds_vol", "conds_val", "conds_inst", "avg_val", "avg_inst_val", "avg_vol", "box_hi", "box_lo",
              "inst_streak", "inst_amt", "inst_src", "inst_amt_est", "r5", "r10", "r20",
              "pullback_method", "pullback_stage", "pullback_support", "pullback_peak_days",
-             "pullback_rise", "pullback_drop"]
+             "pullback_rise", "pullback_drop", "signal_group"]
 NUM_COLS = ["n_conds", "close", "box_pos", "ma_chg", "ma_gap", "avg_val", "avg_inst_val", "avg_vol", "box_hi",
             "box_lo", "inst_streak", "inst_amt", "inst_amt_est", "r5", "r10", "r20",
             "pullback_peak_days", "pullback_rise", "pullback_drop"]
@@ -979,8 +984,14 @@ def load_history():
         df[c] = pd.to_numeric(df[c], errors="coerce")
     for c in ("base_date", "code", "name", "conds", "ma_label", "ma_strict",
               "above_ma", "spike_dir", "pullback2", "basis", "conds_vol", "conds_val", "conds_inst", "inst_src",
-              "pullback_method", "pullback_stage", "pullback_support"):
+              "pullback_method", "pullback_stage", "pullback_support", "signal_group"):
         df[c] = df[c].fillna("").astype(str)
+    # 동일한 기관 검색/눌림목 기준의 이전 기록만 3그룹 복원. 구버전 기록은 섞지 않음.
+    current = (df["basis"] == BASIS_MODE) & (df["pullback_method"] == PULLBACK_METHOD)
+    missing = current & (df["signal_group"] == "")
+    df.loc[missing & (df["pullback_stage"] == "반등 시도"), "signal_group"] = "C"
+    df.loc[missing & (df["pullback_stage"] == "눌림목 후보"), "signal_group"] = "B"
+    df.loc[missing & (df["pullback2"] == "N"), "signal_group"] = "A"
     # 이전(거래량 기준) 기록은 '거래량 기준으로 통과한 것'으로 간주해서 비교에 포함
     old = df["basis"] == ""
     df.loc[old, "conds_vol"] = df.loc[old, "conds"]
@@ -991,6 +1002,15 @@ def load_history():
 def save_history(df):
     os.makedirs(os.path.dirname(HISTORY_PATH) or ".", exist_ok=True)
     df.to_csv(HISTORY_PATH, index=False, encoding="utf-8-sig")
+
+
+def signal_group_of(result):
+    """동일한 검색신호를 A일반 / B눌림목 / C반등시도로 배타적으로 구분."""
+    if result.get("pullback_rebound") or result.get("pullback_stage") == "반등 시도":
+        return "C"
+    if result.get("pullback") or result.get("pullback_stage") == "눌림목 후보":
+        return "B"
+    return "A"
 
 
 def record_history(df, results):
@@ -1007,6 +1027,7 @@ def record_history(df, results):
                 df.at[idx, "pullback2"] = "Y" if r.get("pullback") else "N"
                 df.at[idx, "pullback_method"] = PULLBACK_METHOD
                 df.at[idx, "pullback_stage"] = r.get("pullback_stage", "")
+                df.at[idx, "signal_group"] = signal_group_of(r)
                 df.at[idx, "pullback_support"] = r.get("pullback_support", "")
                 for field in ("pullback_peak_days", "pullback_rise", "pullback_drop"):
                     df.at[idx, field] = r.get(field)
@@ -1031,6 +1052,7 @@ def record_history(df, results):
             "spike_dir": r["spike_dir"], "pullback2": "Y" if r.get("pullback") else "N",
             "pullback_method": PULLBACK_METHOD,
             "pullback_stage": r.get("pullback_stage", ""),
+            "signal_group": signal_group_of(r),
             "pullback_support": r.get("pullback_support", ""),
             "pullback_peak_days": r.get("pullback_peak_days"),
             "pullback_rise": round(r["pullback_rise"], 2) if r.get("pullback_rise") is not None else None,
@@ -1161,12 +1183,162 @@ def build_performance_message(df):
     return "\n".join(lines)
 
 
+
+# ---------------------------------------------------------------- 주간 3그룹 성과 검증
+WEEKLY_COLS = ["report_date", "basis", "pullback_method", "group", "horizon",
+               "unique_signals", "repeats_excluded", "sample_n", "avg_return_pct",
+               "win_rate_pct", "lookback_days", "cooldown_sessions"]
+WEEKLY_LABELS = {"A": "A 일반 검색", "B": "B ⭐ 눌림목 후보", "C": "C ↗ 반등 시도"}
+
+
+def weekly_report_already_sent(report_date):
+    if not os.path.exists(WEEKLY_PATH):
+        return False
+    try:
+        df = pd.read_csv(WEEKLY_PATH, encoding="utf-8-sig", dtype=str)
+        needed = {"report_date", "basis", "pullback_method", "group", "horizon"}
+        if not needed.issubset(df.columns):
+            return False
+        same = (df["report_date"] == report_date) & (df["basis"] == BASIS_MODE) & \
+               (df["pullback_method"] == PULLBACK_METHOD)
+        return len(df.loc[same]) >= 9  # 3개 그룹 × 3개 기간이 기록된 경우만 중복 발송 방지
+    except Exception as e:
+        print("주간 보고 이력 확인 실패:", e)
+        return False
+
+
+def save_weekly_snapshot(records):
+    """텔레그램 발송 성공 후에만 보고 이력을 기록한다. 재실행 중복 전송 방지."""
+    os.makedirs(os.path.dirname(WEEKLY_PATH) or ".", exist_ok=True)
+    df = pd.DataFrame(records, columns=WEEKLY_COLS)
+    if os.path.exists(WEEKLY_PATH):
+        try:
+            prev = pd.read_csv(WEEKLY_PATH, encoding="utf-8-sig", dtype=str)
+            prev = prev.reindex(columns=WEEKLY_COLS)
+            df = pd.concat([prev, df], ignore_index=True)
+        except Exception as e:
+            print("기존 주간 보고 이력 읽기 실패 (원본 보존):", e)
+            return False
+    df.to_csv(WEEKLY_PATH, index=False, encoding="utf-8-sig")
+    return True
+
+
+def load_weekly_trading_sessions(reference_date):
+    """거래일 간격을 평일로 추측하지 않고 KRX 실제 종가 제공 날짜로 확인."""
+    # 최근 180달력일 전의 첫 신호도 거래일 기준으로 판정할 수 있게 여유분 확보.
+    need = int(WEEKLY_LOOKBACK_DAYS / 1.35) + 70
+    for reference_code in ("005930", "000660"):
+        h = get_history(reference_code, need)
+        if h is None or "date" not in h.columns:
+            continue
+        dates = sorted(set(str(v).replace("-", "") for v in h["date"].tolist()))
+        cutoff = (reference_date - dt.timedelta(days=WEEKLY_LOOKBACK_DAYS + 40)).strftime("%Y%m%d")
+        dates = [d for d in dates if cutoff <= d <= reference_date.strftime("%Y%m%d")]
+        if len(dates) > 25:
+            return dates
+    return []
+
+
+def build_weekly_performance_message(history, report_date, sessions):
+    """최초 그룹 신호의 수익률. 동일 코드×그룹의 20거래일 내 반복은 제외."""
+    if not sessions:
+        raise ValueError("KRX 거래일 목록을 확보하지 못했습니다. 20거래일 중복 보정을 생략할 수 없습니다.")
+    pos = {d: n for n, d in enumerate(sessions)}
+    floor = (report_date - dt.timedelta(days=WEEKLY_LOOKBACK_DAYS)).strftime("%Y%m%d")
+    # 집계 시작일 직전 20거래일의 신호도 중복 여부 확인에 사용한다.
+    # 그렇지 않으면 180일 경계 직후 반복된 신호를 새 신호로 잘못 셀 수 있다.
+    seed_floor = (report_date - dt.timedelta(days=WEEKLY_LOOKBACK_DAYS + 40)).strftime("%Y%m%d")
+    df = history.copy()
+    dates = df["base_date"].astype(str).str.replace("-", "", regex=False)
+    choose = (df["basis"] == BASIS_MODE) & (df["pullback_method"] == PULLBACK_METHOD) & \
+             df["signal_group"].isin(("A", "B", "C")) & (dates >= seed_floor) & \
+             (dates <= report_date.strftime("%Y%m%d"))
+    df = df.loc[choose].copy()
+    df["session_date"] = dates.loc[choose]
+    df = df.sort_values(["session_date", "code", "signal_group"])
+    selected = {g: [] for g in WEEKLY_LABELS}
+    repeats = {g: 0 for g in WEEKLY_LABELS}
+    last_seen = {}  # (종목, A/B/C) -> 실제 거래일 인덱스
+    skipped_calendar = 0
+    for _, row in df.iterrows():
+        d = row["session_date"]
+        if d not in pos:
+            if d >= floor:
+                skipped_calendar += 1
+            continue
+        group = row["signal_group"]
+        key = (row["code"], group)
+        last_idx = last_seen.get(key)
+        if last_idx is not None and pos[d] - last_idx <= WEEKLY_COOLDOWN_SESSIONS:
+            if d >= floor:
+                repeats[group] += 1
+            continue
+        last_seen[key] = pos[d]
+        if d >= floor:
+            selected[group].append(row)
+
+    lines = ["📊 <b>Stock Alarm | 금요일 신호 성과 비교</b>",
+             f"기준 {report_date.isoformat()} · 최근 {WEEKLY_LOOKBACK_DAYS}일 / 현재 검색·눌림목 버전",
+             "수익률: 신호일 종가 → 5·10·20거래일 후 종가",
+             "━━━━━━━━━━━━━━━━━━"]
+    snapshots = []
+    for group, label in WEEKLY_LABELS.items():
+        subset = selected[group]
+        lines.append(f"<b>{label}</b> | 독립 신호 {len(subset)}건 (반복 제외 {repeats[group]}건)")
+        for n, col in ((5, "r5"), (10, "r10"), (20, "r20")):
+            values = pd.to_numeric(pd.Series([r.get(col) for r in subset], dtype="object"), errors="coerce").dropna()
+            size = len(values)
+            avg = round(float(values.mean()), 2) if size else None
+            win = round(float((values > 0).mean()) * 100, 1) if size else None
+            note = " · 표본부족" if size < WEEKLY_MIN_RELIABLE else ""
+            lines.append(f"  {n}일: {avg:+.2f}% / 상승 {win:.0f}% (n={size}){note}" if size else f"  {n}일: 집계 대기 (n=0)")
+            snapshots.append({"report_date": report_date.isoformat(), "basis": BASIS_MODE,
+                              "pullback_method": PULLBACK_METHOD, "group": group, "horizon": n,
+                              "unique_signals": len(subset), "repeats_excluded": repeats[group],
+                              "sample_n": size, "avg_return_pct": avg, "win_rate_pct": win,
+                              "lookback_days": WEEKLY_LOOKBACK_DAYS,
+                              "cooldown_sessions": WEEKLY_COOLDOWN_SESSIONS})
+        lines.append("")
+    if skipped_calendar:
+        lines.append(f"※ 거래일 검증 불가로 제외된 과거 기록: {skipped_calendar}건")
+    lines.extend(["동일 종목·동일 그룹은 20거래일 이내 최초 신호만 집계합니다.",
+                  "서로 다른 그룹의 동일 종목은 각각 집계될 수 있어 독립 표본은 아닙니다.",
+                  "기존 검색/눌림목 판정 버전은 제외합니다. 30건 미만은 참고용입니다.",
+                  "종가 기준 관찰 수익률이며 실제 알림 수신 후 매수 수익률이 아닙니다."])
+    return "\n".join(lines), snapshots
+
+
+def send_friday_performance(history, now, base_date):
+    """금요일 장 마감 저녁 검색 알림 뒤 별도 3그룹 보고. 동일 금요일 재전송 방지."""
+    if not SEND_WEEKLY_PERFORMANCE or now.weekday() != 4:
+        return
+    today = now.date()
+    if base_date != today.isoformat():
+        print("금요일 성과 보고 생략: 당일 KRX 기준일이 아닙니다:", base_date)
+        return
+    if weekly_report_already_sent(today.isoformat()):
+        print("금요일 성과 보고는 이미 발송되었습니다:", today)
+        return
+    sessions = load_weekly_trading_sessions(today)
+    if not sessions:
+        print("금요일 성과 보고 생략: KRX 실제 거래일 조회 실패")
+        return
+    message, snapshots = build_weekly_performance_message(history, today, sessions)
+    if len(message) > 3800:
+        print("금요일 성과 보고 생략: 메시지 길이 초과", len(message))
+        return
+    if tg_send(message, use_html=True):
+        if not save_weekly_snapshot(snapshots):
+            print("경고: 주간 보고 텔레그램 발송은 성공했으나 CSV 기록에 실패했습니다")
+        else:
+            print("금요일 주간 성과 보고 전송 및 기록 완료:", today)
+
 # ---------------------------------------------------------------- 텔레그램
 def tg_send(text, use_html=False):
     if not TG_TOKEN or not TG_CHAT_ID:
         print("[오류] 텔레그램 토큰/채팅ID(Secrets)가 설정되지 않았습니다.")
         print(text)
-        return
+        return False
     url = f"https://api.telegram.org/bot{TG_TOKEN}/sendMessage"
     data = {"chat_id": TG_CHAT_ID, "text": text, "disable_web_page_preview": True}
     if use_html:
@@ -1175,11 +1347,15 @@ def tg_send(text, use_html=False):
         r = requests.post(url, data=data, timeout=15)
         if r.status_code == 200:
             print("텔레그램 전송 성공")
+            ok = True
         else:
             print("텔레그램 전송 실패:", r.status_code, r.text)
+            ok = False
     except Exception as e:
         print("텔레그램 전송 실패:", e)
+        ok = False
     time.sleep(1)
+    return ok
 
 
 def tg_send_long(text, use_html=False):
@@ -2829,6 +3005,13 @@ def main():
                 tg_send_long(perf_msg, use_html=True)
     except Exception as e:
         print("성과 기록 처리 오류:", e)
+    # 기존 18:30 검색 결과·기관/연기금 현황판 발송이 끝난 다음에만 금요일 보고를 보낸다.
+    # 성과 조회에 실패하더라도 이 부분은 기존 검색 알림을 막지 않도록 별도로 보호한다.
+    try:
+        if SEND_WEEKLY_PERFORMANCE and now.weekday() == 4:
+            send_friday_performance(load_history(), now, base_date)
+    except Exception as e:
+        print("금요일 성과 보고 처리 오류:", type(e).__name__, e)
     print("완료. 해당 종목:", len(results))
 
 
