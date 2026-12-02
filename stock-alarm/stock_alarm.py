@@ -803,6 +803,10 @@ def analyze_rows(code, name, d21):
     inst_amt = (d20["inst"] * d20["close"]).sum() / 1e8  # 억원(추정: 순매수 수량 x 종가)
     inst_amt_est, inst_act = inst_amt, False
     inst_amt, inst_act = float(d20["inst_val"].sum()) / 1e8, True  # 억원(KRX 실제 기관 순매수 거래대금)
+    # 조건①②③ 결과표의 표시·정렬 전용: 최근 10일 KRX 기관 실제 순매수대금.
+    # 20일 기관합계 양수 필터와 기존 히스토리 inst_amt(20일)는 그대로 유지.
+    inst_amt10 = float(d10["inst_val"].sum()) / 1e8
+    inst_qty10 = float(d10["inst"].sum())
     if USE_INSTITUTION:
         if d20["inst"].isna().any():
             return None, "nodata", last_date
@@ -850,6 +854,8 @@ def analyze_rows(code, name, d21):
         "close": int(close),
         "inst_qty": 0 if pd.isna(inst_sum) else inst_sum,
         "inst_amt": 0 if pd.isna(inst_amt) else inst_amt,
+        "inst_qty10": 0 if pd.isna(inst_qty10) else inst_qty10,
+        "inst_amt10": 0 if pd.isna(inst_amt10) else inst_amt10,
         "inst_amt_est": 0 if pd.isna(inst_amt_est) else inst_amt_est, "inst_amt_act": inst_act,
         "inst_sign": i_sign, "inst_streak": i_n, "inst_days": i_days,
         "ma_label": None, "ma_chg": None, "ma_up_days": None,
@@ -1496,7 +1502,7 @@ def send_condition_messages(results, total, nodata, base_date, source_label=""):
     for k in (1, 2, 3):
         icon, title, desc = COND_INFO[k]
         items = [r for r in results if k in r["hits"]]
-        items.sort(key=lambda r: r["inst_amt"], reverse=True)  # 기관 순매수 큰 순
+        items.sort(key=lambda r: r["inst_amt10"], reverse=True)  # 조건별 표: 최근 10일 기관 순매수 큰 순
         shown = items[:MAX_PER_CONDITION]
         n3 = sum(1 for r in items if len(r["hits"]) >= 3)
         n2 = sum(1 for r in items if len(r["hits"]) == 2)
@@ -1514,7 +1520,7 @@ def send_condition_messages(results, total, nodata, base_date, source_label=""):
                   f"{fresh_line()}"
                   f"🔎 검사 {total}종목 → <b>해당 {len(items)}종목</b>"
                   f"{tier_txt}\n"
-                  f"↕ 기관 순매수 큰 순 정렬\n"
+                  f"↕ 최근 10거래일 기관 누적 순매수대금 큰 순 정렬\n"
                   f"━━━━━━━━━━━━━━")
         blocks = []
         for n, r in enumerate(shown, 1):
@@ -1537,7 +1543,7 @@ def send_condition_messages(results, total, nodata, base_date, source_label=""):
                 f"{detail_line(k, r)}\n"
                 f"{spike_line(r) if k != 3 else ''}"
                 f"{ma_line(r)}"
-                f"🏦 기관 20일 순매수 <b>{r['inst_amt']:+,.0f}억</b> ({r['inst_qty']:+,.0f}주) · 연속 {inst_streak_text(r)}\n"
+                f"🏦 기관 10일 순매수 <b>{r['inst_amt10']:+,.0f}억</b> ({r['inst_qty10']:+,.0f}주) · 연속 {inst_streak_text(r)}\n"
                 f"──────────────")
         if not blocks:
             blocks.append("해당 종목이 없습니다.")
@@ -1632,12 +1638,12 @@ def render_condition_image(k, chunk, start_rank, n_items, n_hidden, total, nodat
     LINE, HEAD_BG, PINK = (232, 234, 238), (246, 247, 249), (253, 230, 230)
     ROWBG, ROWBG2, ROWGOLD = (255, 255, 255), (249, 250, 252), (255, 246, 214)
     W, ROW, TOP_H, HEAD_H = 1280, 52, 132, 70
-    actual20 = bool(chunk) and all(r.get("inst_amt_act") for r in chunk)
-    amt20_txt = ("기관 20일 = KRX 기관합계 순매수 거래대금(실제 체결금액)의 20일 합계" if actual20
-                 else "기관 20일 = 기관 일별 순매수 수량×종가의 20일 합계(추정)")
+    actual10 = bool(chunk) and all(r.get("inst_amt_act") for r in chunk)
+    amt10_txt = ("기관 10일 = KRX 기관합계 순매수 거래대금(실제 체결금액)의 최근 10일 합계" if actual10
+                 else "기관 10일 = 기관 일별 순매수 수량×종가의 최근 10일 합계(추정)")
     notes = [f"빨강 알약 = KRX 기관 순매수금액 조건 충족 / 유동성 기준: 전체 10일 일평균 거래대금 {MIN_AVG_VALUE_EOK:g}억 이상 / "
              "박스 위치 0%=하단, 100%=상단",
-             amt20_txt + ", 기관 연속 = 최근일부터 연속 순매수(빨강)·순매도(파랑) 일수 / ETF·레버리지·스팩·리츠 제외 / "
+             amt10_txt + ", 기관 기본 필터=20일 순매수 양수 / 기관 연속 = 최근일부터 연속 순매수(빨강)·순매도(파랑) 일수 / ETF·레버리지·스팩·리츠 제외 / "
              "매수 추천이 아니며 투자 판단과 책임은 본인에게 있습니다"]
     if NOTES_EXTRA["provisional"]:
         notes.insert(1, NOTES_EXTRA["provisional"])
@@ -1678,7 +1684,7 @@ def render_condition_image(k, chunk, start_rank, n_items, n_hidden, total, nodat
                 w = tw(txt, f_badge)
                 draw_pill(d, txt, f_badge, x - w - 12, 41, fg, bg, "left", padx=12, pady=5)
                 x -= w + 24 + 10
-    put(24, 84, f"기준일 {base_date}  ·  출처 {source_label}  ·  해당 {n_items}종목  ·  기관 순매수 큰 순", f_small, GRAY)
+    put(24, 84, f"기준일 {base_date}  ·  출처 {source_label}  ·  해당 {n_items}종목  ·  기관 10일 순매수 큰 순", f_small, GRAY)
     if FRESH and FRESH.get("lag", 0) > 0:
         put(24, 110, f"※ 최신 수급 미반영: 예상 기준일 {FRESH['expected']}, 실제 {FRESH['base']} ({FRESH['lag']}거래일 전 자료)", f_small, RED)
     elif FRESH:
@@ -1704,7 +1710,7 @@ def render_condition_image(k, chunk, start_rank, n_items, n_hidden, total, nodat
     for vx in (92, 370, 470, 584, 690, 806, 922, 1048, 1192):
         d.line((vx, y0, vx, y0 + HEAD_H + ROW * len(chunk)), fill=(236, 238, 242), width=1)
     head2(R_PRICE, "현재가", "(원)", "right")
-    head2(R_INST, "기관 20일", "(억)", "right", RED)
+    head2(R_INST, "기관 10일", "(억)", "right", RED)
     head2(C_STK, "기관 연속", "순매수", "center")
     head2(R_VOL, "박스폭", "(%)", "right")
     head2(R_VAL, "기관 순매수", sub, "right")
@@ -1753,7 +1759,7 @@ def render_condition_image(k, chunk, start_rank, n_items, n_hidden, total, nodat
         put(X_NAME, cy, nm, f_bold, INK)
 
         put(R_PRICE, cy, f"{r['close']:,}", f_body, INK, "right")
-        put(R_INST, cy, f"{r['inst_amt']:+,.0f}", f_bold, DRED, "right")
+        put(R_INST, cy, f"{r['inst_amt10']:+,.0f}", f_bold, DRED, "right")
 
         # 기관 연속: 알약 (10일 이상은 진한 면)
         sg, n_st = r.get("inst_sign", 0), r.get("inst_streak", 0)
@@ -1854,7 +1860,7 @@ def render_condition_mobile_image(k, chunk, start_rank, n_items, n_hidden,
     PALE_RED, PALE_GOLD = (255, 233, 233), (255, 249, 223)
     actual = bool(chunk) and all(r.get("inst_amt_act") for r in chunk)
     foot = ["왼쪽 띠: 빨강=3조건 · 주황=2조건 · 파랑=1조건 / 노랑 배경=눌림목",
-            f"20일 기관 금액: {'KRX 실제 순매수금액 합계' if actual else '순매수수량×종가 추정'}",
+            f"10일 기관 금액: {'KRX 실제 순매수금액 합계' if actual else '순매수수량×종가 추정'}",
             f"기본 필터: 박스 20일 ≤20% · 전체 거래대금 10일 평균 ≥{MIN_AVG_VALUE_EOK:g}억",
             "기관 20일 순매수 합계 양수 · 기관 조건 ①②③ 중 1개 이상 통과"]
     if k == 1:
@@ -1907,7 +1913,7 @@ def render_condition_mobile_image(k, chunk, start_rank, n_items, n_hidden,
         3: f"최근 10일 평균 2배·일별 {MIN_INST_SPIKE_EOK:g}억 이상, {COND3_COUNT}회 이상",
     }[k]
     put(PAD,112,desc,fs,SUB)
-    put(PAD,148,f"기준일 {base_date} · {source_label} · 기관 20일 순매수 순",fm,SUB)
+    put(PAD,148,f"기준일 {base_date} · {source_label} · 기관 10일 순매수 순",fm,SUB)
     d.line((PAD,HEADER_H-9,W-PAD,HEADER_H-9),fill=LINE,width=2)
 
     for j,r in enumerate(chunk):
@@ -1925,8 +1931,8 @@ def render_condition_mobile_image(k, chunk, start_rank, n_items, n_hidden,
         put(W-PAD-18,y+29,f"{int(r.get('close',0)):,}원",f,INK,'right')
         d.line((PAD+20,y+49,W-PAD-20,y+49),fill=LINE,width=1)
 
-        inst20 = float(r.get('inst_amt',0))
-        put(PAD+21,y+73,f"기관 20일 {inst20:+,.0f}억",fb,RED if inst20>0 else BLUE)
+        inst10 = float(r.get('inst_amt10',0))
+        put(PAD+21,y+73,f"기관 10일 {inst10:+,.0f}억",fb,RED if inst10>0 else BLUE)
         metric,ok = metric_of(r,'val',k)
         pill_msg=f"조건{k}  {metric}"
         pill_right(pill_msg,W-PAD-28,y+73,RED if ok else SUB,PALE_RED if ok else BG)
