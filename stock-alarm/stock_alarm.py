@@ -7,7 +7,7 @@
   - 종가/거래량/전체 거래대금/기관 순매수량/기관 순매수 거래대금
   - 저녁 조건①②③은 KRX 실제 기관 순매수 거래대금, 유동성 필터는 전체 거래대금으로 판정
 알림 : 조건 1, 2, 3 각각 별도의 텔레그램 표 이미지 (기관 순매수 큰 순, 실패 시 글자 메시지로 대체)
-저녁 : 한국시간 18:30 GitHub 실행 → KRX 조회 → 검색 완료 즉시 전송 (19:00 대기 없음)
+저녁 : 한국시간 17:30 GitHub 실행 → KRX 조회 → 검색 완료 즉시 전송 (대기 없음)
 추가 정보 : 박스 안 위치 / 급증일 가격 방향 / 60일선 방향 / 눌림목 후보·반등 시도
 성과 기록 : history/alerts.csv 에 알림 종목을 저장하고 5·10·20일 뒤 수익률을 자동 계산
 자료 신선도 : 매 실행마다 기준일/지연 여부를 history/freshness.csv 에 기록하고, 하루 이상 늦으면 알림에 경고 표시
@@ -1971,20 +1971,36 @@ def render_top40_image(chunk, start_rank, caps, base_date, source_label, actual=
 
 
 def tg_send_photo(png, caption):
+    """사진 최초 1회 + 실패 시 최대 2회 재시도. 모두 실패하면 호출 측에서 문자로 대체."""
     if not TG_TOKEN or not TG_CHAT_ID:
         print("[오류] 텔레그램 토큰/채팅ID(Secrets)가 설정되지 않았습니다. (이미지 %d바이트)" % len(png))
         return False
-    try:
-        r = requests.post(f"https://api.telegram.org/bot{TG_TOKEN}/sendPhoto",
-                          data={"chat_id": TG_CHAT_ID, "caption": caption, "parse_mode": "HTML"},
-                          files={"photo": ("top40.png", png, "image/png")}, timeout=30)
-        ok = r.status_code == 200
-        print("텔레그램 사진 전송", "성공" if ok else f"실패: {r.status_code} {r.text[:150]}")
-    except Exception as e:
-        print("텔레그램 사진 전송 실패:", e)
-        ok = False
+    url = f"https://api.telegram.org/bot{TG_TOKEN}/sendPhoto"
+    for attempt in range(1, 4):
+        try:
+            r = requests.post(
+                url,
+                data={"chat_id": TG_CHAT_ID, "caption": caption, "parse_mode": "HTML"},
+                files={"photo": ("top40.png", png, "image/png")},
+                timeout=30,
+            )
+            if r.status_code == 200:
+                print(f"텔레그램 사진 전송 성공 ({attempt}/3회 시도)")
+                time.sleep(1)
+                return True
+            print(f"텔레그램 사진 전송 실패 ({attempt}/3회 시도): "
+                  f"HTTP {r.status_code} {r.text[:150]}")
+        except Exception as e:
+            # 네트워크 오류 문자열에 bot 토큰이 포함될 수 있으므로 로그에서 숨긴다.
+            print(f"텔레그램 사진 전송 실패 ({attempt}/3회 시도): "
+                  f"{str(e).replace(TG_TOKEN, '***')[:200]}")
+        if attempt < 3:
+            wait_s = 2 * attempt  # 실패 후 2초, 4초 간격으로 2회 추가 시도
+            print(f"텔레그램 사진 재시도: {wait_s}초 후 ({attempt + 1}/3회)")
+            time.sleep(wait_s)
+    print("텔레그램 사진 3회 전송 실패 — 기존 문자 메시지 대체 처리")
     time.sleep(1)
-    return ok
+    return False
 
 
 def send_top40_images(picked, caps, base_date, source_label, actual=False, cmp_txt=""):
@@ -2799,7 +2815,7 @@ def run_probe():
 
 
 # ---------------------------------------------------------------- 실행
-# 저녁 main은 GitHub Actions 예약 시각(18:30)에 KRX 조회·계산을 시작하며,
+# 저녁 main은 GitHub Actions 예약 시각(17:30)에 KRX 조회·계산을 시작하며,
 # 모든 계산이 완료되면 시각 대기 없이 즉시 텔레그램 결과를 전송한다.
 # 장중 intraday는 기존 11:30 실행을 유지한다.
 
@@ -3005,7 +3021,7 @@ def main():
                 tg_send_long(perf_msg, use_html=True)
     except Exception as e:
         print("성과 기록 처리 오류:", e)
-    # 기존 18:30 검색 결과·기관/연기금 현황판 발송이 끝난 다음에만 금요일 보고를 보낸다.
+    # 기존 17:30 검색 결과·기관/연기금 현황판 발송이 끝난 다음에만 금요일 보고를 보낸다.
     # 성과 조회에 실패하더라도 이 부분은 기존 검색 알림을 막지 않도록 별도로 보호한다.
     try:
         if SEND_WEEKLY_PERFORMANCE and now.weekday() == 4:
