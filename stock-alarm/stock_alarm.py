@@ -34,9 +34,10 @@ BOX_MAX_RANGE = 0.20    # 박스권: 20일 종가 (최고-최저)/최저 가 20%
 
 SIGNAL_WINDOW = 10      # 기관 순매수 검색 조건/유동성 기준: 최근 10거래일
 COND1_RATIO = 0.30      # 조건1: 최근 10일 후반 5일 평균 기관 순매수금액이 전반 5일보다 30% 이상 증가
+COND1_FIRST_MIN_EOK = 1.0  # 조건1: 전반 5일 평균 기관 순매수금액이 최소 +1억원일 때만 증가율 판정
 COND2_RISE_DAYS = 5     # 조건2: 최근 10일 안의 전일 대비 9개 구간 중 순매수금액 증가 5회 이상(증가일 양수)
 COND3_MULT = 2.0        # 조건3: 최근 10일 기관 일평균 순매수금액의 2배 이상이며
-COND3_COUNT = 2         #        하루 최소 +5억원 순매수한 날이 최근 10일 중 2회 이상
+COND3_COUNT = 3         #        하루 최소 +5억원 순매수한 날이 최근 10일 중 3회 이상
 MIN_INST_SPIKE_EOK = 5  # 조건3: 급증일의 기관 일별 순매수금액 최소 +5억원
 
 MA_PERIOD = 60          # 이동평균선 기간
@@ -56,7 +57,7 @@ PULLBACK_MA_GAP = 3.0         # 종가가 20일선 또는 60일선 대비 ±3% �
 PULLBACK_REBOUND_DAYS = 3     # 반등 시도: 전일 상승 + 직전 3일 최고 종가 돌파
 PULLBACK_METHOD = "rise40_peak20_drop3to10_ma20or60_v2"
 
-BASIS_MODE = "institution_10d_value30_spike5"  # 기존 검색기록과 조건 변경일을 구분
+BASIS_MODE = "institution_10d_value30_cond1min1_spike3_v3"  # 변경된 검색식과 이전 성과기록 분리
 MIN_AVG_VALUE_EOK = 30  # 유동성: 최근 10일 전체 거래대금 일평균 30억원 이상
 USE_INSTITUTION = True  # True: 기관 20일 누적 순매수금액이 양수인 종목만
 PER_MARKET_COUNT = 400  # 코스피/코스닥 각각 시가총액 상위 몇 종목을 검사할지 (우선주는 이 외에 추가)
@@ -112,6 +113,8 @@ SEND_PF = True          # 연기금 순매수 TOP 40 + 기관·연기금 겹침 
 OVERLAP_RANK = 20       # 겹침 종목: 기관 TOP N 과 연기금 TOP N 에 모두 든 종목
 TOP_FORMAT = "image"    # TOP 40 표시 방식: image(표 이미지) / text(글자) / both  (이미지가 실패하면 자동으로 글자로 대체)
 COND_FORMAT = "image"   # 조건 1·2·3 표시 방식: image(표 이미지) / text(글자) / both  (이미지가 실패하면 자동으로 글자로 대체)
+COND_IMAGE_STYLE = "mobile"   # mobile: 스마트폰용 큰 글씨·종목별 카드 / classic: 기존 9열 표
+MOBILE_ROWS_PER_IMAGE = 8     # 모바일 사진 1장당 종목 수 (8개 = 글씨 크기 및 가로 겹침 개선)
 CODE_RE = re.compile(r"^[0-9A-Z]{6}$")
 BASIS_ON = {"vol": False, "val": True}  # 기존 표 구조의 val 칸을 기관 순매수금액 지표로 재사용
 BASIS_TXT = "기관 순매수금액"
@@ -693,12 +696,13 @@ def basis_metrics(series21):
     """KRX 기관합계의 일별 실제 순매수 거래대금(원) 기준 조건①②③ 판정.
 
     ① 최근 10거래일의 후반 5일 평균이 전반 5일 평균보다 30% 이상 증가.
-       전반/후반 평균 모두 양수여야 하며 순매도는 음수로 반영.
+       전반 5일 기관 순매수 평균이 최소 +1억원 이상이며 후반 평균 양수일 때만 산정.
+       순매도는 음수로 반영.
     ② 최근 10거래일 안에서 전일 대비 기관 순매수금액이 증가한 날이
        5회 이상. 10일 내부 9개 비교만 사용하며, 증가일 값이 양수여야 함.
        (예: -5억→-2억은 증가로 세지 않고 -5억→+2억은 증가로 인정.)
     ③ 최근 10일 기관 일평균 순매수금액이 양수일 때, 일별 순매수금액이
-       그 평균의 2배이면서 최소 +5억원 이상인 날이 2회 이상.
+       그 평균의 2배이면서 최소 +5억원 이상인 날이 3회 이상.
     반환 mask는 기존 20일 박스권·급증일 가격방향 기능과 호환되도록
     20개 길이로 만들고 뒤쪽 10거래일에만 급증일을 표시한다.
     """
@@ -708,7 +712,8 @@ def basis_metrics(series21):
     s10 = s.tail(SIGNAL_WINDOW).reset_index(drop=True)
     half = SIGNAL_WINDOW // 2
     first, last = float(s10.iloc[:half].mean()), float(s10.iloc[half:].mean())
-    ratio = (last / first - 1) * 100 if first > 0 and last > 0 else float("nan")
+    ratio = ((last / first - 1) * 100
+             if first >= COND1_FIRST_MIN_EOK * 1e8 and last > 0 else float("nan"))
     prev, current = s10.iloc[:-1].to_numpy(), s10.iloc[1:].to_numpy()
     rise_days = int(((current > prev) & (current > 0)).sum())
     mean10 = float(s10.mean())
@@ -716,7 +721,7 @@ def basis_metrics(series21):
     spike10 = (s10.to_numpy() >= threshold) if mean10 > 0 else np.zeros(SIGNAL_WINDOW, dtype=bool)
     mask = np.zeros(WINDOW, dtype=bool)
     mask[-SIGNAL_WINDOW:] = spike10
-    return {"ratio": ratio, "rise_days": rise_days,
+    return {"ratio": ratio, "first5_avg_eok": first / 1e8, "rise_days": rise_days,
             "spikes": int(spike10.sum()), "mask": mask,
             "spike_threshold_eok": threshold / 1e8 if mean10 > 0 else float("nan")}
 
@@ -1395,7 +1400,7 @@ def esc(s):
 
 
 COND_INFO = {
-    1: ("🟢", "조건1", f"최근 10일 후반 5일 평균 기관 순매수금액 +{COND1_RATIO*100:.0f}% 이상(전반 5일 대비)"),
+    1: ("🟢", "조건1", f"전반 5일 기관 순매수 평균 ≥{COND1_FIRST_MIN_EOK:g}억, 후반 5일 평균 +{COND1_RATIO*100:.0f}% 이상"),
     2: ("🟡", "조건2", f"최근 10일 중 전일 대비 기관 순매수금액 증가 {COND2_RISE_DAYS}회 이상(비연속)"),
     3: ("🔴", "조건3", f"최근 10일 평균의 {COND3_MULT:g}배·일별 최소 {MIN_INST_SPIKE_EOK:g}억 이상 순매수 {COND3_COUNT}회 이상"),
 }
@@ -1421,13 +1426,27 @@ def box_label(pos):
     return "하단" if pos < 33 else ("중단" if pos < 67 else "상단")
 
 
+def fmt_cond1_ratio(v):
+    """조건1 표시값 포맷. 전반 5일 평균이 매우 작을 때 증가율이 과도하게 커질 수 있어
+    1,000% 이상은 배수로 축약해 표기한다. 예) +103030% -> 1,031배
+    """
+    if v != v:
+        return "–"
+    if abs(v) >= 1000:
+        mult = 1 + v / 100.0
+        return f"{mult:,.0f}배"
+    return f"{v:+.0f}%"
+
+
 def metric_of(r, basis, k):
     """(표시 문자열, 통과 여부) - basis: 'vol' 또는 'val'"""
     m = r["m"][basis]
     on = BASIS_ON[basis]
     if k == 1:
         v = m["ratio"]
-        return (f"{v:+.0f}%" if v == v else "–"), (on and v == v and v >= COND1_RATIO * 100)
+        if m.get("first5_avg_eok", COND1_FIRST_MIN_EOK) < COND1_FIRST_MIN_EOK:
+            return f"전반<{COND1_FIRST_MIN_EOK:g}억", False
+        return fmt_cond1_ratio(v), (on and v == v and v >= COND1_RATIO * 100)
     if k == 2:
         return f"{m['rise_days']}회", (on and m["rise_days"] >= COND2_RISE_DAYS)
     return f"{m['spikes']}회", (on and m["spikes"] >= COND3_COUNT)
@@ -1612,7 +1631,7 @@ def render_condition_image(k, chunk, start_rank, n_items, n_hidden, total, nodat
     ORANGE, GOLD = (245, 140, 30), (232, 176, 20)
     LINE, HEAD_BG, PINK = (232, 234, 238), (246, 247, 249), (253, 230, 230)
     ROWBG, ROWBG2, ROWGOLD = (255, 255, 255), (249, 250, 252), (255, 246, 214)
-    W, ROW, TOP_H, HEAD_H = 1250, 52, 132, 70
+    W, ROW, TOP_H, HEAD_H = 1280, 52, 132, 70
     actual20 = bool(chunk) and all(r.get("inst_amt_act") for r in chunk)
     amt20_txt = ("기관 20일 = KRX 기관합계 순매수 거래대금(실제 체결금액)의 20일 합계" if actual20
                  else "기관 20일 = 기관 일별 순매수 수량×종가의 20일 합계(추정)")
@@ -1622,6 +1641,8 @@ def render_condition_image(k, chunk, start_rank, n_items, n_hidden, total, nodat
              "매수 추천이 아니며 투자 판단과 책임은 본인에게 있습니다"]
     if NOTES_EXTRA["provisional"]:
         notes.insert(1, NOTES_EXTRA["provisional"])
+    if k == 1:
+        notes.append(f"조건1 증가율은 전반 5일 순매수 평균 ≥{COND1_FIRST_MIN_EOK:g}억일 때만 계산합니다.")
     if n_hidden > 0:
         notes.append(f"외 {n_hidden}종목은 표시하지 않았습니다 (상위 {MAX_PER_CONDITION}개까지 표시)")
     if nodata:
@@ -1666,8 +1687,8 @@ def render_condition_image(k, chunk, start_rank, n_items, n_hidden, total, nodat
     # 열 위치 (9개 열)
     C_RANK, C_SIG, X_NAME = 40, 78, 104
     R_PRICE, R_INST, C_STK = 392, 504, 612
-    R_VOL, R_VAL = 744, 854
-    R_BOXP, C_MA, R_GAP = 968, 1080, 1226
+    R_VOL, R_VAL = 730, 846
+    R_BOXP, C_MA, R_GAP = 960, 1090, 1254
     sub = {1: "증가율", 2: "10일 중 증가", 3: "급증 횟수"}[k]
     y0 = TOP_H
     d.rectangle((0, y0, W, y0 + HEAD_H), fill=HEAD_BG)
@@ -1680,6 +1701,8 @@ def render_condition_image(k, chunk, start_rank, n_items, n_hidden, total, nodat
 
     put(C_RANK, hy, "#", f_head, GRAY, "center")
     put(X_NAME, hy, "종목명", f_head, GRAY)
+    for vx in (92, 370, 470, 584, 690, 806, 922, 1048, 1192):
+        d.line((vx, y0, vx, y0 + HEAD_H + ROW * len(chunk)), fill=(236, 238, 242), width=1)
     head2(R_PRICE, "현재가", "(원)", "right")
     head2(R_INST, "기관 20일", "(억)", "right", RED)
     head2(C_STK, "기관 연속", "순매수", "center")
@@ -1808,12 +1831,145 @@ def render_condition_image(k, chunk, start_rank, n_items, n_hidden, total, nodat
     return buf.getvalue()
 
 
+def render_condition_mobile_image(k, chunk, start_rank, n_items, n_hidden,
+                                  total, nodata, base_date, source_label, badges=None):
+    """스마트폰용 조건 결과. 종목별 4행 카드: 한 사진 8종목, 가로 중첩 없는 배치."""
+    try:
+        from PIL import Image, ImageDraw
+    except Exception as exc:
+        print("Pillow 불러오기 실패:", exc)
+        return None
+    ft = load_font(34, True)
+    fb = load_font(26, True)
+    f = load_font(22)
+    fs = load_font(19)
+    fm = load_font(18)
+    if not all((ft, fb, f, fs, fm)):
+        print("모바일 이미지용 한글 폰트를 찾지 못했습니다.")
+        return None
+
+    W, PAD, CARD_H, GAP, HEADER_H = 900, 24, 154, 12, 184
+    RED, ORANGE, BLUE, INK = (190, 37, 43), (221, 117, 28), (43, 103, 184), (34, 42, 53)
+    SUB, LINE, BG = (105, 119, 136), (226, 230, 236), (246, 248, 251)
+    PALE_RED, PALE_GOLD = (255, 233, 233), (255, 249, 223)
+    actual = bool(chunk) and all(r.get("inst_amt_act") for r in chunk)
+    foot = ["왼쪽 띠: 빨강=3조건 · 주황=2조건 · 파랑=1조건 / 노랑 배경=눌림목",
+            f"20일 기관 금액: {'KRX 실제 순매수금액 합계' if actual else '순매수수량×종가 추정'}",
+            f"기본 필터: 박스 20일 ≤20% · 전체 거래대금 10일 평균 ≥{MIN_AVG_VALUE_EOK:g}억",
+            "기관 20일 순매수 합계 양수 · 기관 조건 ①②③ 중 1개 이상 통과"]
+    if k == 1:
+        foot.append(f"조건1은 전반 5일 평균 기관 순매수 ≥{COND1_FIRST_MIN_EOK:g}억일 때만 판정")
+    if NOTES_EXTRA.get("provisional"):
+        foot.append(str(NOTES_EXTRA["provisional"]))
+    if n_hidden:
+        foot.append(f"그 외 {n_hidden}개 종목은 이미지 표시에서 제외")
+    if nodata:
+        foot.append(f"자료 미흡/수집 실패 제외: {nodata}종목")
+    foot.append("※ 20시 확정 전 수급은 잠정치 · 투자 권유가 아닙니다")
+
+    preview = ImageDraw.Draw(Image.new('RGB', (W, 20)))
+    foot_lines = []
+    for t in foot:
+        foot_lines.extend(wrap_px(preview, t, fm, W-2*PAD))
+    height = HEADER_H + (CARD_H + GAP)*len(chunk) + 35 + 27*len(foot_lines) + 16
+    img = Image.new('RGB', (W, height), 'white')
+    d = ImageDraw.Draw(img)
+
+    def put(x, cy, msg, font, color=INK, align='left'):
+        msg = str(msg)
+        wt = d.textlength(msg, font=font)
+        xx = x if align == 'left' else (x-wt if align == 'right' else x-wt/2)
+        d.text((xx, cy), msg, font=font, fill=color, anchor='lm')
+
+    def ellipsis(msg, font, max_width):
+        msg = str(msg)
+        if d.textlength(msg,font=font) <= max_width:
+            return msg
+        while msg and d.textlength(msg+'…',font=font) > max_width:
+            msg = msg[:-1]
+        return msg+'…'
+
+    def pill_right(msg, x_right, cy, fg, fill):
+        width = d.textlength(msg,font=fb)
+        left = x_right-width-20
+        d.rounded_rectangle((left-7,cy-19,x_right+7,cy+19),radius=17,fill=fill)
+        put(x_right-3,cy,msg,fb,fg,'right')
+
+    page_end = start_rank+len(chunk)-1
+    d.rounded_rectangle((PAD,23,PAD+70,82),radius=14,fill=(225,235,250))
+    put(PAD+35,52,str(k),ft,BLUE,'center')
+    put(PAD+90,53,f"조건{k}",ft)
+    put(W-PAD,53,f"{start_rank}~{page_end}위 / 전체 {n_items}종목",fs,SUB,'right')
+
+    desc = {
+        1: f"기관 후반5일 평균 +{COND1_RATIO*100:g}% · 전반5일 평균 ≥{COND1_FIRST_MIN_EOK:g}억원",
+        2: f"최근 10일 중 기관 순매수금액 증가 {COND2_RISE_DAYS}회 이상",
+        3: f"최근 10일 평균 2배·일별 {MIN_INST_SPIKE_EOK:g}억 이상, {COND3_COUNT}회 이상",
+    }[k]
+    put(PAD,112,desc,fs,SUB)
+    put(PAD,148,f"기준일 {base_date} · {source_label} · 기관 20일 순매수 순",fm,SUB)
+    d.line((PAD,HEADER_H-9,W-PAD,HEADER_H-9),fill=LINE,width=2)
+
+    for j,r in enumerate(chunk):
+        y = HEADER_H+j*(CARD_H+GAP)
+        n_best = r.get('n_best',len(r.get('hits',[])))
+        bg = PALE_GOLD if r.get('pullback') else ('white' if j%2==0 else BG)
+        d.rounded_rectangle((PAD,y,W-PAD,y+CARD_H),radius=16,fill=bg,outline=LINE,width=2)
+        accent = RED if n_best>=3 else (ORANGE if n_best==2 else BLUE)
+        d.rounded_rectangle((PAD,y,PAD+6,y+CARD_H),radius=3,fill=accent)
+        rank = start_rank+j
+        put(PAD+21,y+29,str(rank),fs,SUB)
+        nm = ('↗ ' if r.get('pullback_rebound') else ('★ ' if r.get('pullback') else '')) + str(r.get('name',''))
+        nm = ellipsis(nm,fb,505)
+        put(PAD+72,y+29,nm,fb,INK)
+        put(W-PAD-18,y+29,f"{int(r.get('close',0)):,}원",f,INK,'right')
+        d.line((PAD+20,y+49,W-PAD-20,y+49),fill=LINE,width=1)
+
+        inst20 = float(r.get('inst_amt',0))
+        put(PAD+21,y+73,f"기관 20일 {inst20:+,.0f}억",fb,RED if inst20>0 else BLUE)
+        metric,ok = metric_of(r,'val',k)
+        pill_msg=f"조건{k}  {metric}"
+        pill_right(pill_msg,W-PAD-28,y+73,RED if ok else SUB,PALE_RED if ok else BG)
+
+        streak = inst_streak_text(r)
+        pos = float(r.get('box_pos',50))
+        box = float(r.get('box',0))
+        put(PAD+21,y+106,f"기관 {streak}  ·  박스 {box:.1f}%  /  {box_label(pos)} {pos:.0f}%",fs,SUB)
+        lab = r.get('ma_label')
+        chg = r.get('ma_chg')
+        gap60 = r.get('ma_gap')
+        if lab is None or chg is None or not (chg==chg):
+            ma_text='60일선 분석 불가'
+        else:
+            ma_text=f"60일선 {lab} {float(chg):+.1f}%"
+        if gap60 is not None and gap60==gap60:
+            if r.get('pullback') and r.get('pullback_support')=='20일선':
+                near_gap=r.get('ma20_gap')
+                if near_gap is not None and near_gap==near_gap:
+                    ma_text+=f"  ·  20일 이격 {float(near_gap):+.1f}%"
+            else:
+                ma_text+=f"  ·  60일 이격 {float(gap60):+.1f}%"
+        put(PAD+21,y+136,ellipsis(ma_text,fs,W-2*PAD-40),fs,BLUE if lab=='하락' else SUB)
+
+    footy=HEADER_H+(CARD_H+GAP)*len(chunk)+18
+    d.line((PAD,footy-12,W-PAD,footy-12),fill=LINE,width=1)
+    for idx,line in enumerate(foot_lines):
+        put(PAD,footy+idx*27,line,fm,SUB)
+    import io
+    b=io.BytesIO()
+    img.save(b,format='PNG',optimize=True)
+    return b.getvalue()
+
+
 def send_condition_images(k, shown, n_items, total, nodata, base_date, source_label, caption_head, badges=None):
     """조건 k 표 이미지 전송 (20종목씩 나눔). 하나라도 실패하면 False"""
-    parts = [shown[i:i + 20] for i in range(0, len(shown), 20)]
+    mobile = COND_IMAGE_STYLE == "mobile"
+    batch = MOBILE_ROWS_PER_IMAGE if mobile else 20
+    parts = [shown[i:i + batch] for i in range(0, len(shown), batch)]
     for pi, chunk in enumerate(parts):
-        png = render_condition_image(k, chunk, pi * 20 + 1, n_items, max(0, n_items - len(shown)),
-                                     total, nodata, base_date, source_label, badges)
+        renderer = render_condition_mobile_image if mobile else render_condition_image
+        png = renderer(k, chunk, pi * batch + 1, n_items, max(0, n_items - len(shown)),
+                       total, nodata, base_date, source_label, badges)
         if png is None:
             return False
         caption = caption_head + (f"\n({pi + 1}/{len(parts)})" if len(parts) > 1 else "")
