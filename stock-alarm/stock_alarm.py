@@ -1,12 +1,13 @@
 # -*- coding: utf-8 -*-
 """
-박스권 + 거래대금 증가 종목 텔레그램 알림 (GitHub Actions용)
-데이터 출처 : 1순위 네이버 증권 (m.stock.naver.com 공개 JSON 주소, 비공식)
-              2순위(백업) 한국거래소 KRX 정보데이터시스템 (pykrx 라이브러리, KRX 회원 ID/PW 필요)
+박스권 + 기관 순매수금액 증가 종목 텔레그램 알림 (GitHub Actions용)
+데이터 출처 : 저녁 main은 한국거래소 KRX 정보데이터시스템 (pykrx, KRX 회원 ID/PW 필요)
+              장중 intraday는 네이버 시세 조회를 사용
   - 종목 목록 : 시장별 시가총액 상위 400 + 전체 우선주 추가 (ETF/ETN/레버리지/인버스/스팩/리츠 제외)
-  - 종가/거래량/기관 순매수량
-  - DATA_SOURCE: auto(네이버 실패 시 KRX 전환) / naver / krx
+  - 종가/거래량/전체 거래대금/기관 순매수량/기관 순매수 거래대금
+  - 저녁 조건①②③은 KRX 실제 기관 순매수 거래대금, 유동성 필터는 전체 거래대금으로 판정
 알림 : 조건 1, 2, 3 각각 별도의 텔레그램 표 이미지 (기관 순매수 큰 순, 실패 시 글자 메시지로 대체)
+저녁 : 한국시간 18:30 GitHub 실행 → KRX 조회 → 검색 완료 즉시 전송 (19:00 대기 없음)
 추가 정보 : 박스 안 위치 / 급증일 가격 방향 / 60일선 방향(단순+엄격)
 성과 기록 : history/alerts.csv 에 알림 종목을 저장하고 5·10·20일 뒤 수익률을 자동 계산
 자료 신선도 : 매 실행마다 기준일/지연 여부를 history/freshness.csv 에 기록하고, 하루 이상 늦으면 알림에 경고 표시
@@ -31,10 +32,12 @@ import pandas as pd
 WINDOW = 20             # 분석 기간 (거래일)
 BOX_MAX_RANGE = 0.20    # 박스권: 20일 종가 (최고-최저)/최저 가 20% 이하
 
-COND1_RATIO = 0.30      # 조건1: 후반10일 평균 거래대금이 전반10일 평균보다 30% 이상 증가
-COND2_STREAK = 6        # 조건2: 전일 대비 거래대금이 '중간에 끊기지 않고' 연속 증가한 일수
-COND3_MULT = 2.0        # 조건3: 20일 평균 거래대금의 2배 이상 터진 날이
-COND3_COUNT = 3         #        3회 이상
+SIGNAL_WINDOW = 10      # 기관 순매수 검색 조건/유동성 기준: 최근 10거래일
+COND1_RATIO = 0.30      # 조건1: 최근 10일 후반 5일 평균 기관 순매수금액이 전반 5일보다 30% 이상 증가
+COND2_RISE_DAYS = 5     # 조건2: 최근 10일 안의 전일 대비 9개 구간 중 순매수금액 증가 5회 이상(증가일 양수)
+COND3_MULT = 2.0        # 조건3: 최근 10일 기관 일평균 순매수금액의 2배 이상이며
+COND3_COUNT = 2         #        하루 최소 +5억원 순매수한 날이 최근 10일 중 2회 이상
+MIN_INST_SPIKE_EOK = 5  # 조건3: 급증일의 기관 일별 순매수금액 최소 +5억원
 
 MA_PERIOD = 60          # 이동평균선 기간
 MA_FLAT_PCT = 2.0       # 60일선 20일 변화율이 ±2% 이내면 '횡보'
@@ -45,9 +48,9 @@ PULLBACK_BOX_MAX = 33       # 박스 위치 33% 이하(하단)
 PULLBACK_SPIKE_UP_MIN = 2   # 급증일 중 종가가 전일보다 오른 날 2일 이상
 PULLBACK_MA_GAP = 3.0       # 종가가 60일선 대비 ±3% 이내
 
-BASIS_MODE = "value"    # 조건1·2·3은 거래대금만 판정, 거래량은 조회·표시 자료로만 사용
-MIN_AVG_VALUE_EOK = 30  # 유동성 필터: 20일 평균 일 거래대금이 이 값(억원) 미만이면 제외 (0이면 끔)
-USE_INSTITUTION = True  # True: 기관 20일 누적 순매수량이 플러스인 종목만
+BASIS_MODE = "institution_10d_value30_spike5"  # 기존 검색기록과 조건 변경일을 구분
+MIN_AVG_VALUE_EOK = 30  # 유동성: 최근 10일 전체 거래대금 일평균 30억원 이상
+USE_INSTITUTION = True  # True: 기관 20일 누적 순매수금액이 양수인 종목만
 PER_MARKET_COUNT = 400  # 코스피/코스닥 각각 시가총액 상위 몇 종목을 검사할지 (우선주는 이 외에 추가)
 MAX_PER_CONDITION = 30  # 조건별 메시지에 표시할 최대 종목 수
 REQUEST_GAP = 0.3       # 요청 간격(초) - 너무 빠르면 차단될 수 있음
@@ -97,8 +100,8 @@ OVERLAP_RANK = 20       # 겹침 종목: 기관 TOP N 과 연기금 TOP N 에 �
 TOP_FORMAT = "image"    # TOP 40 표시 방식: image(표 이미지) / text(글자) / both  (이미지가 실패하면 자동으로 글자로 대체)
 COND_FORMAT = "image"   # 조건 1·2·3 표시 방식: image(표 이미지) / text(글자) / both  (이미지가 실패하면 자동으로 글자로 대체)
 CODE_RE = re.compile(r"^[0-9A-Z]{6}$")
-BASIS_ON = {"vol": BASIS_MODE in ("both", "volume"), "val": BASIS_MODE in ("both", "value")}
-BASIS_TXT = {"both": "거래량·거래대금", "volume": "거래량", "value": "거래대금"}.get(BASIS_MODE, "거래량·거래대금")
+BASIS_ON = {"vol": False, "val": True}  # 기존 표 구조의 val 칸을 기관 순매수금액 지표로 재사용
+BASIS_TXT = "기관 순매수금액"
 VALUE_SRC = {"actual": 0, "est": 0}   # 거래대금을 거래소 제공값으로 썼는지, 종가×거래량 추정으로 썼는지 집계
 
 # ETF/ETN/레버리지/스팩/리츠 제외용 이름 규칙
@@ -482,12 +485,14 @@ def krx_collect(stock):
             if oh is None:
                 continue
             net, net_val = krx_net_both(stock, d, m)
+            if net is None or net_val is None:
+                raise RuntimeError(f"KRX 기관 순매수금액 미수신: {d} {m} (정확한 금액 없이 검색 불가)")
             f = pd.DataFrame({"close": pd.to_numeric(oh["종가"], errors="coerce"),
                               "vol": pd.to_numeric(oh["거래량"], errors="coerce")})
             f["val"] = (pd.to_numeric(oh["거래대금"], errors="coerce")
                         if "거래대금" in oh.columns else float("nan"))
             f["inst"] = net.reindex(f.index).fillna(0) if net is not None else float("nan")
-            f["inst_val"] = net_val.reindex(f.index).fillna(0) if net_val is not None else float("nan")
+            f["inst_val"] = net_val.reindex(f.index).fillna(0)  # KRX에 행이 없는 종목은 기관 순매수 0원으로 처리
             f["mkt"] = m
             frames.append(f)
         panel = pd.concat(frames) if frames else None
@@ -672,20 +677,42 @@ def analyze(code, name):
 
 
 def basis_metrics(series21):
-    """한 기준(거래량 또는 거래대금)의 조건 지표: 후반/전반 증가율(%), 연속 증가 일수, 급증일 표시"""
-    s20 = series21.tail(WINDOW).reset_index(drop=True)
-    first, last = s20.iloc[:10].mean(), s20.iloc[10:].mean()
-    ratio = (last / first - 1) * 100 if first > 0 else float("nan")
-    streak = longest_streak((series21.diff().iloc[1:] > 0).tolist())
-    mask = (s20 >= s20.mean() * COND3_MULT).values
-    return {"ratio": ratio, "streak": streak, "spikes": int(mask.sum()), "mask": mask}
+    """KRX 기관합계의 일별 실제 순매수 거래대금(원) 기준 조건①②③ 판정.
+
+    ① 최근 10거래일의 후반 5일 평균이 전반 5일 평균보다 30% 이상 증가.
+       전반/후반 평균 모두 양수여야 하며 순매도는 음수로 반영.
+    ② 최근 10거래일 안에서 전일 대비 기관 순매수금액이 증가한 날이
+       5회 이상. 10일 내부 9개 비교만 사용하며, 증가일 값이 양수여야 함.
+       (예: -5억→-2억은 증가로 세지 않고 -5억→+2억은 증가로 인정.)
+    ③ 최근 10일 기관 일평균 순매수금액이 양수일 때, 일별 순매수금액이
+       그 평균의 2배이면서 최소 +5억원 이상인 날이 2회 이상.
+    반환 mask는 기존 20일 박스권·급증일 가격방향 기능과 호환되도록
+    20개 길이로 만들고 뒤쪽 10거래일에만 급증일을 표시한다.
+    """
+    s = pd.to_numeric(series21, errors="coerce").reset_index(drop=True)
+    if len(s) < WINDOW + 1 or s.isna().any():
+        raise ValueError("기관 순매수금액 시계열은 결측 없이 21거래일 필요")
+    s10 = s.tail(SIGNAL_WINDOW).reset_index(drop=True)
+    half = SIGNAL_WINDOW // 2
+    first, last = float(s10.iloc[:half].mean()), float(s10.iloc[half:].mean())
+    ratio = (last / first - 1) * 100 if first > 0 and last > 0 else float("nan")
+    prev, current = s10.iloc[:-1].to_numpy(), s10.iloc[1:].to_numpy()
+    rise_days = int(((current > prev) & (current > 0)).sum())
+    mean10 = float(s10.mean())
+    threshold = max(mean10 * COND3_MULT, MIN_INST_SPIKE_EOK * 1e8)
+    spike10 = (s10.to_numpy() >= threshold) if mean10 > 0 else np.zeros(SIGNAL_WINDOW, dtype=bool)
+    mask = np.zeros(WINDOW, dtype=bool)
+    mask[-SIGNAL_WINDOW:] = spike10
+    return {"ratio": ratio, "rise_days": rise_days,
+            "spikes": int(spike10.sum()), "mask": mask,
+            "spike_threshold_eok": threshold / 1e8 if mean10 > 0 else float("nan")}
 
 
 def basis_hits(m):
     hits = []
     if m["ratio"] == m["ratio"] and m["ratio"] >= COND1_RATIO * 100:
         hits.append(1)
-    if m["streak"] >= COND2_STREAK:
+    if m["rise_days"] >= COND2_RISE_DAYS:
         hits.append(2)
     if m["spikes"] >= COND3_COUNT:
         hits.append(3)
@@ -733,16 +760,19 @@ def analyze_rows(code, name, d21):
     if lo <= 0 or (hi - lo) / lo > BOX_MAX_RANGE:
         return None, "ok", last_date
 
-    # 유동성 필터: 20일 평균 일 거래대금(억원)이 기준 미만이면 제외
-    avg_val = float(d20["val"].mean()) / 1e8
-    if MIN_AVG_VALUE_EOK > 0 and avg_val < MIN_AVG_VALUE_EOK:
+    # 유동성: 최근 10거래일 전체 거래대금 평균 30억원 이상.
+    # 기관 순매수금액은 이 유동성 필터에 사용하지 않는다.
+    d10 = d21.tail(SIGNAL_WINDOW).reset_index(drop=True)
+    avg_val = float(d10["val"].mean()) / 1e8
+    if avg_val < MIN_AVG_VALUE_EOK:
         return None, "ok", last_date
-
-    # 조건①②③은 거래대금 기준으로만 판정한다.
-    # 거래량은 원시 자료/장중 참고값으로 유지하며 스크리닝 기준으로 계산하지 않는다.
-    mv = {"ratio": float("nan"), "streak": 0, "spikes": 0,
+    # 조건①②③에는 KRX 실제 기관 일별 순매수금액만 사용(순매도 음수).
+    if "inst_val" not in d21.columns or d21["inst_val"].isna().any():
+        return None, "nodata", last_date
+    avg_inst_val = float(d10["inst_val"].mean()) / 1e8
+    mv = {"ratio": float("nan"), "rise_days": 0, "spikes": 0,
           "mask": np.zeros(WINDOW, dtype=bool)}
-    ma_ = basis_metrics(d21["val"])
+    ma_ = basis_metrics(d21["inst_val"])
     hv = []
     ha = basis_hits(ma_)
     hits = sorted(set(hv + ha))
@@ -754,15 +784,14 @@ def analyze_rows(code, name, d21):
     inst_sum = d20["inst"].sum()
     inst_amt = (d20["inst"] * d20["close"]).sum() / 1e8  # 억원(추정: 순매수 수량 x 종가)
     inst_amt_est, inst_act = inst_amt, False
-    if "inst_val" in d20.columns and d20["inst_val"].notna().all():
-        inst_amt, inst_act = float(d20["inst_val"].sum()) / 1e8, True  # 억원(KRX 실제 체결금액)
+    inst_amt, inst_act = float(d20["inst_val"].sum()) / 1e8, True  # 억원(KRX 실제 기관 순매수 거래대금)
     if USE_INSTITUTION:
         if d20["inst"].isna().any():
             return None, "nodata", last_date
         if (inst_amt if inst_act else inst_sum) <= 0:
             return None, "ok", last_date
 
-    # 급증일(두 기준 중 하나라도 급증)의 가격 방향
+    # 기관 순매수금액 급증일의 주가 상승/하락 방향
     mask = np.zeros(WINDOW, dtype=bool)
     if BASIS_ON["vol"]:
         mask |= mv["mask"]
@@ -788,7 +817,7 @@ def analyze_rows(code, name, d21):
 
     close = float(d20["close"].iloc[-1])
     box_pos = 50.0 if hi == lo else (close - lo) / (hi - lo) * 100
-    prim = ma_ if BASIS_ON["val"] else mv  # 글자 메시지에서 대표로 보여줄 기준
+    prim = ma_  # 기관 순매수금액만 판정
     i_sign, i_n, i_days = inst_streak_of(d21["inst"])
 
     return {
@@ -797,8 +826,8 @@ def analyze_rows(code, name, d21):
         "m": {"vol": {k: v for k, v in mv.items() if k != "mask"},
               "val": {k: v for k, v in ma_.items() if k != "mask"}},
         "box": (hi - lo) / lo * 100, "box_pos": box_pos, "box_hi": float(hi), "box_lo": float(lo),
-        "avg_val": avg_val, "avg_vol": float(d20["vol"].mean()),
-        "ratio": prim["ratio"], "streak": prim["streak"], "spikes": spikes,
+        "avg_val": avg_val, "avg_inst_val": avg_inst_val, "avg_vol": float(d20["vol"].mean()),
+        "ratio": prim["ratio"], "rise_days": prim["rise_days"], "spikes": spikes,
         "spike_up": up, "spike_dn": dn, "spike_dir": spike_dir,
         "close": int(close),
         "inst_qty": 0 if pd.isna(inst_sum) else inst_sum,
@@ -844,7 +873,7 @@ def enrich_ma(r):
 
 def is_pullback(r):
     """⭐ 눌림목 패턴: 60일선이 꾸준히 오르는 추세에서 종가가 60일선 근처(±3%)까지 내려와 있고,
-    박스 하단이며, 거래량 급증일에는 주가가 오른 날이 많았던 종목"""
+    박스 하단이며, 기관 순매수금액 급증일에는 주가가 오른 날이 많았던 종목"""
     gap = r.get("ma_gap")
     return bool(gap is not None
                 and abs(gap) <= PULLBACK_MA_GAP
@@ -857,9 +886,9 @@ def is_pullback(r):
 # ---------------------------------------------------------------- 성과 기록
 HIST_COLS = ["base_date", "code", "name", "conds", "n_conds", "close", "box_pos",
              "ma_label", "ma_chg", "ma_strict", "above_ma", "ma_gap", "spike_dir",
-             "pullback2", "basis", "conds_vol", "conds_val", "avg_val", "avg_vol", "box_hi", "box_lo",
+             "pullback2", "basis", "conds_vol", "conds_val", "conds_inst", "avg_val", "avg_inst_val", "avg_vol", "box_hi", "box_lo",
              "inst_streak", "inst_amt", "inst_src", "inst_amt_est", "r5", "r10", "r20"]
-NUM_COLS = ["n_conds", "close", "box_pos", "ma_chg", "ma_gap", "avg_val", "avg_vol", "box_hi",
+NUM_COLS = ["n_conds", "close", "box_pos", "ma_chg", "ma_gap", "avg_val", "avg_inst_val", "avg_vol", "box_hi",
             "box_lo", "inst_streak", "inst_amt", "inst_amt_est", "r5", "r10", "r20"]
 
 
@@ -879,7 +908,7 @@ def load_history():
     for c in NUM_COLS:
         df[c] = pd.to_numeric(df[c], errors="coerce")
     for c in ("base_date", "code", "name", "conds", "ma_label", "ma_strict",
-              "above_ma", "spike_dir", "pullback2", "basis", "conds_vol", "conds_val", "inst_src"):
+              "above_ma", "spike_dir", "pullback2", "basis", "conds_vol", "conds_val", "conds_inst", "inst_src"):
         df[c] = df[c].fillna("").astype(str)
     # 이전(거래량 기준) 기록은 '거래량 기준으로 통과한 것'으로 간주해서 비교에 포함
     old = df["basis"] == ""
@@ -906,8 +935,10 @@ def record_history(df, results):
             "base_date": r["date"], "code": r["code"], "name": r["name"],
             "conds": ",".join(map(str, r["hits"])), "n_conds": r.get("n_best", len(r["hits"])),
             "basis": BASIS_MODE, "conds_vol": ",".join(map(str, r.get("hits_vol", []))),
-            "conds_val": ",".join(map(str, r.get("hits_val", []))),
-            "avg_val": round(r.get("avg_val", float("nan")), 1), "avg_vol": round(r.get("avg_vol", float("nan"))),
+            "conds_val": "",  # 이전의 전체 거래대금 조건과 혼동하지 않도록 분리
+            "conds_inst": ",".join(map(str, r.get("hits_val", []))),
+            "avg_val": round(r.get("avg_val", float("nan")), 1), "avg_inst_val": round(r.get("avg_inst_val", float("nan")), 2),
+            "avg_vol": round(r.get("avg_vol", float("nan"))),
             "box_hi": round(r.get("box_hi", float("nan")), 1), "box_lo": round(r.get("box_lo", float("nan")), 1),
             "inst_streak": r.get("inst_sign", 0) * r.get("inst_streak", 0),
             "close": r["close"], "box_pos": round(r["box_pos"], 1),
@@ -990,7 +1021,12 @@ def build_performance_message(df):
         return df[col].apply(lambda s: str(k) in str(s).split(","))
 
     v_any, a_any = has_basis("conds_vol"), has_basis("conds_val")
+    inst_any = has_basis("conds_inst")
     groups = [
+        ("【신규】 기관 순매수금액 기준 통과", df[inst_any]),
+        ("조건1 · 기관 순매수금액", df[has_basis("conds_inst", 1)]),
+        ("조건2 · 기관 순매수금액", df[has_basis("conds_inst", 2)]),
+        ("조건3 · 기관 순매수금액", df[has_basis("conds_inst", 3)]),
         ("【기준 비교】 거래량 기준 통과", df[v_any]),
         ("【기준 비교】 거래대금 기준 통과", df[a_any]),
         ("【기준 비교】 두 기준 모두 통과", df[v_any & a_any]),
@@ -1092,9 +1128,9 @@ def esc(s):
 
 
 COND_INFO = {
-    1: ("🟢", "조건1", f"후반10일 평균 {BASIS_TXT}이 전반10일보다 {COND1_RATIO*100:.0f}% 이상 증가"),
-    2: ("🟡", "조건2", f"{BASIS_TXT}이 전일 대비 끊기지 않고 연속 {COND2_STREAK}일 이상 증가"),
-    3: ("🔴", "조건3", f"20일 평균 {BASIS_TXT}의 {COND3_MULT:g}배 이상 터진 날 {COND3_COUNT}회 이상"),
+    1: ("🟢", "조건1", f"최근 10일 후반 5일 평균 기관 순매수금액 +{COND1_RATIO*100:.0f}% 이상(전반 5일 대비)"),
+    2: ("🟡", "조건2", f"최근 10일 중 전일 대비 기관 순매수금액 증가 {COND2_RISE_DAYS}회 이상(비연속)"),
+    3: ("🔴", "조건3", f"최근 10일 평균의 {COND3_MULT:g}배·일별 최소 {MIN_INST_SPIKE_EOK:g}억 이상 순매수 {COND3_COUNT}회 이상"),
 }
 
 
@@ -1126,14 +1162,14 @@ def metric_of(r, basis, k):
         v = m["ratio"]
         return (f"{v:+.0f}%" if v == v else "–"), (on and v == v and v >= COND1_RATIO * 100)
     if k == 2:
-        return f"{m['streak']}일", (on and m["streak"] >= COND2_STREAK)
+        return f"{m['rise_days']}회", (on and m["rise_days"] >= COND2_RISE_DAYS)
     return f"{m['spikes']}회", (on and m["spikes"] >= COND3_COUNT)
 
 
 def detail_line(k, r):
-    label = {1: "증가율(후반/전반)", 2: "연속 증가", 3: "급증"}[k]
+    label = {1: "증가율(후반5일/전반5일)", 2: "10일 중 증가 횟수", 3: "급증"}[k]
     parts = []
-    for basis, nm in (("vol", "거래량"), ("val", "거래대금")):
+    for basis, nm in (("val", "기관 순매수금액"),):
         if not BASIS_ON[basis]:
             continue
         txt, ok = metric_of(r, basis, k)
@@ -1205,7 +1241,8 @@ def send_condition_messages(results, total, nodata, base_date, source_label=""):
                 f"{mark}<b>{n}. {esc(r['name'])}</b> ({esc(r['code'])})\n"
                 f"{strong_line}"
                 f"{pb_line}"
-                f"💰 {r['close']:,}원  ·  📦 박스폭 {r['box']:.1f}%  ·  💵 일평균 거래대금 {r['avg_val']:,.0f}억\n"
+                f"💰 {r['close']:,}원  ·  📦 박스폭 {r['box']:.1f}%  ·  💵 전체 10일 평균 거래대금 {r['avg_val']:,.0f}억\n"
+                f"🏦 기관 10일 일평균 순매수 {r['avg_inst_val']:+,.1f}억\n"
                 f"🧭 박스 위치 {r['box_pos']:.0f}% ({box_label(r['box_pos'])})\n"
                 f"{detail_line(k, r)}\n"
                 f"{spike_line(r) if k != 3 else ''}"
@@ -1229,8 +1266,9 @@ def send_condition_messages(results, total, nodata, base_date, source_label=""):
                 footer.append(f"⚠ 자료 미흡/수집 실패 제외: {nodata}개")
             if NOTES_EXTRA["provisional"]:
                 footer.append("※ " + NOTES_EXTRA["provisional"])
-            footer.append(f"※ 판정 기준: {BASIS_TXT}만 검토 / 20일 평균 거래대금 "
-                          f"{MIN_AVG_VALUE_EOK:g}억 미만 종목 제외 / ETF·레버리지·스팩·리츠 제외\n"
+            footer.append(f"※ 조건 ①②③은 KRX 기관 순매수금액 기준, "
+                          f"유동성은 전체 최근 10일 평균 거래대금 {MIN_AVG_VALUE_EOK:g}억 이상 / "
+                          f"기관 20일 누적 순매수 양수 / ETF·레버리지·스팩·리츠 제외\n"
                           f"※ 거래대금: {value_src_text()}\n"
                           "※ 투자 판단과 책임은 본인에게 있습니다.")
         if COND_FORMAT in ("image", "both") and shown:
@@ -1304,7 +1342,7 @@ def render_condition_image(k, chunk, start_rank, n_items, n_hidden, total, nodat
     actual20 = bool(chunk) and all(r.get("inst_amt_act") for r in chunk)
     amt20_txt = ("기관 20일 = KRX 기관합계 순매수 거래대금(실제 체결금액)의 20일 합계" if actual20
                  else "기관 20일 = 기관 일별 순매수 수량×종가의 20일 합계(추정)")
-    notes = [f"빨강 알약 = 해당 기준 통과, 회색 = 미통과 / 20일 평균 거래대금 {MIN_AVG_VALUE_EOK:g}억 미만 종목 제외 / "
+    notes = [f"빨강 알약 = KRX 기관 순매수금액 조건 충족 / 유동성 기준: 전체 10일 일평균 거래대금 {MIN_AVG_VALUE_EOK:g}억 이상 / "
              "박스 위치 0%=하단, 100%=상단",
              amt20_txt + ", 기관 연속 = 최근일부터 연속 순매수(빨강)·순매도(파랑) 일수 / ETF·레버리지·스팩·리츠 제외 / "
              "매수 추천이 아니며 투자 판단과 책임은 본인에게 있습니다"]
@@ -1356,7 +1394,7 @@ def render_condition_image(k, chunk, start_rank, n_items, n_hidden, total, nodat
     R_PRICE, R_INST, C_STK = 392, 504, 612
     R_VOL, R_VAL = 744, 854
     R_BOXP, C_MA, R_GAP = 968, 1080, 1226
-    sub = {1: "증가율", 2: "연속 증가", 3: "급증 횟수"}[k]
+    sub = {1: "증가율", 2: "10일 중 증가", 3: "급증 횟수"}[k]
     y0 = TOP_H
     d.rectangle((0, y0, W, y0 + HEAD_H), fill=HEAD_BG)
     d.rectangle((402, y0, R_INST + 20, y0 + HEAD_H), fill=PINK)
@@ -1372,7 +1410,7 @@ def render_condition_image(k, chunk, start_rank, n_items, n_hidden, total, nodat
     head2(R_INST, "기관 20일", "(억)", "right", RED)
     head2(C_STK, "기관 연속", "순매수", "center")
     head2(R_VOL, "박스폭", "(%)", "right")
-    head2(R_VAL, "거래대금", sub, "right")
+    head2(R_VAL, "기관 순매수", sub, "right")
     head2(R_BOXP, "박스 위치", "(0%=하단)", "right")
     head2(C_MA, "60일선", "(20일 변화)", "center")
     head2(R_GAP, "종가 vs", "60일선", "right")
@@ -1436,7 +1474,7 @@ def render_condition_image(k, chunk, start_rank, n_items, n_hidden, total, nodat
         else:
             put(C_STK, cy, stxt, f_body, GRAY, "center")
 
-        # '거래량' 열 대신 박스폭 표시, 세 조건의 판정은 거래대금만 사용
+        # 박스폭과 기관 순매수금액 조건의 지표를 분리하여 표시
         put(R_VOL, cy, f"{r['box']:.1f}%", f_body, INK, "right")
         txt, ok = metric_of(r, "val", k)
         if ok:
@@ -1553,7 +1591,7 @@ def render_top40_image(chunk, start_rank, caps, base_date, source_label, actual=
                else f"금액 = 기관 일별 순매수 수량 × 종가의 {TOP_DAYS}일 합계(추정)")
     foot = [amt_txt + f" / 시총 대비 = {TOP_DAYS}일 순매수 금액 ÷ 시가총액"
             + ("" if caps else " (시총 자료 없음 → –)"),
-            (("정규장 마감 후 자료(20시 최종 확정 전, 수 % 이내 차이 가능)" if NOTES_EXTRA["provisional"]
+            (("20시 확정 전 잠정 자료(정정 폭 미확인)" if NOTES_EXTRA["provisional"]
               else "확정 데이터 기준(장중 추정 아님)")
              + " / ETF·레버리지·스팩·리츠 제외 / 투자 판단과 책임은 본인에게 있습니다")]
     if cmp_txt:
@@ -2225,7 +2263,7 @@ def render_intraday_image(rows, shown, base_date, now_txt, n_cand):
     ORANGE, GOLD = (245, 140, 30), (232, 176, 20)
     LINE, HEAD_BG, YEL, LBLUE = (232, 234, 238), (246, 247, 249), (255, 249, 226), (234, 241, 255)
     W, ROW, TOP_H, HEAD_H = 1100, 50, 112, 70
-    notes = ["속도 = 오늘 누적 ÷ 어제까지 20일 평균 하루치 (100% 이상이면 오전에 이미 하루 평균을 넘긴 것) / "
+    notes = ["속도 = 오늘 누적 거래대금 ÷ 저녁 검색 당시 기록한 일평균 거래대금 (신규 기준 10일, 100% 이상이면 하루 평균 초과) / "
              "박스 = 20일 종가 범위 (상단 돌파·하단 이탈)",
              "장중 값은 계속 변하며 확정 자료가 아닙니다. 매수 추천이 아니며 투자 판단과 책임은 본인에게 있습니다."]
     if len(rows) > len(shown):
@@ -2482,23 +2520,9 @@ def run_probe():
 
 
 # ---------------------------------------------------------------- 실행
-SEND_MORNING = (7, 50)   # 오전 전송 시각 (한국시간)
-SEND_EVENING = (19, 0)   # 오후 19:00부터 텔레그램 발송 시작 (18:25부터 미리 검색·분석)
-
-
-def wait_until_send_time():
-    """계산을 먼저 끝내 두고, 오후 19:00부터 전송.
-    이미 그 시각이 지났으면 기다리지 않고 바로 전송. 수동 실행(FORCE)은 바로 전송."""
-    if FORCE:
-        return
-    now = dt.datetime.now(KST)
-    h, m = SEND_MORNING if now.hour < 12 else SEND_EVENING
-    target = now.replace(hour=h, minute=m, second=0, microsecond=0)
-    wait = (target - now).total_seconds()
-    if 0 < wait <= 45 * 60:  # 최대 45분까지만 대기
-        print(f"{h:02d}:{m:02d}까지 {int(wait)}초 대기")
-        time.sleep(wait)
-
+# 저녁 main은 GitHub Actions 예약 시각(18:30)에 KRX 조회·계산을 시작하며,
+# 모든 계산이 완료되면 시각 대기 없이 즉시 텔레그램 결과를 전송한다.
+# 장중 intraday는 기존 11:30 실행을 유지한다.
 
 def is_market_closed(today):
     if today.weekday() >= 5:
@@ -2607,28 +2631,6 @@ def scan_krx():
             "top_rows": top_rows, "krx_stock": stock}
 
 
-def wait_for_krx_today(now, deadline_hm=(18, 35), step=120):
-    """거래일 저녁 실행 전용: KRX 에 오늘 기관 수급이 올라올 때까지 기다림. 마감 시각이 되면 있는 자료로 진행"""
-    if is_market_closed(now.date()):
-        return
-    stock = krx_import()
-    if stock is None:
-        return
-    d = now.date().strftime("%Y%m%d")
-    deadline = now.replace(hour=deadline_hm[0], minute=deadline_hm[1], second=0, microsecond=0)
-    while True:
-        df, col = krx_net_df(stock, d, "KOSPI")
-        if df is not None and len(df) > 0:
-            print("KRX 오늘 기관 수급 도착 확인")
-            return
-        cur = dt.datetime.now(KST)
-        if cur >= deadline:
-            print("KRX 오늘 자료 미도착 - 있는 자료로 진행합니다")
-            return
-        print(f"KRX 오늘 자료 대기 중... ({cur.strftime('%H:%M')})")
-        time.sleep(step)
-
-
 def main():
     if MODE == "probe":
         run_probe()
@@ -2642,10 +2644,11 @@ def main():
         print("휴장일이라 건너뜁니다:", now.date())
         return
 
-    order = {"auto": ["krx", "naver"], "krx_first": ["krx", "naver"], "naver_first": ["naver", "krx"],
-             "naver": ["naver"], "krx": ["krx"]}.get(DATA_SOURCE, ["krx", "naver"])
-    if order[0] == "krx" and not FORCE and now.hour >= 16:
-        wait_for_krx_today(now)  # 저녁 실행: KRX 에 오늘 자료가 올라올 때까지 (최대 18:35)
+    # 기관 순매수금액은 KRX 실제 체결금액이 필수이므로 네이버 대체 검색은 금지.
+    # MODE=intraday와 MODE=probe는 위에서 별도로 처리하므로 기존 방식 유지.
+    order = ["krx"]
+    print("검색 기준: 조건①②③ KRX 기관 일별 순매수금액 / 유동성 최근 10일 전체 거래대금 평균 30억")
+    # KRX 자료 확인을 위해 추가로 대기하지 않고 현재 시점의 자료를 바로 수집한다.
     out, label = None, ""
     for i, src in enumerate(order):
         out = scan_krx() if src == "krx" else scan_naver()
@@ -2670,7 +2673,7 @@ def main():
     FRESH.update(compute_fresh(now, base_date))
     if label.startswith("한국거래소") and base_date == dt.datetime.now(KST).date().isoformat() \
             and dt.datetime.now(KST).hour < 20:
-        NOTES_EXTRA["provisional"] = "기관 수급은 20시 최종 확정 전 자료입니다 (시간외 반영 전이라 최종값과 수 % 이내 차이 가능)"
+        NOTES_EXTRA["provisional"] = "기관 순매수금액은 20시 최종 확정 전 잠정 자료로 이후 변경될 수 있습니다"
     if FRESH.get("lag", 0) > 0:
         print(f"⚠ 최신 수급 미반영: 예상 {FRESH['expected']} / 실제 {FRESH['base']} ({FRESH['lag']}거래일)")
 
@@ -2685,19 +2688,19 @@ def main():
         r["pullback"] = is_pullback(r)
     print("⭐ 눌림목 패턴:", sum(1 for r in results if r["pullback"]), "종목")
 
-    # 성과 기록 저장 + 과거 알림 종목 수익률 갱신
-    perf_msg = None
+    # 이번 검색 결과는 먼저 저장(다음날 11:30 장중 점검에도 사용).
+    # 과거 종목의 5/10/20일 수익률 갱신은 API 조회가 오래 걸릴 수 있으므로
+    # Telegram 전송 뒤로 이동하여 저녁 알림이 늦어지는 것을 방지한다.
     try:
         hist = load_history()
         hist = record_history(hist, results)
-        hist = update_returns(hist)
         save_history(hist)
-        perf_msg = build_performance_message(hist)
     except Exception as e:
-        print("성과 기록 처리 오류:", e)
+        print("검색 결과 기록 오류:", e)
 
     record_freshness(now, label, base_dates, total, nodata, len(results), "ok", t0)
-    wait_until_send_time()
+    # 19:00까지 대기하지 않고, 검색·60일선 분석·당일 기록이 끝나면 바로 발송한다.
+    print("KRX 조회·분석 완료 — 텔레그램 즉시 전송 시작:", dt.datetime.now(KST).strftime("%H:%M:%S"))
     send_condition_messages(results, total, nodata, base_date, label)
     picked_inst = []
     try:  # 별도 현황판: 실패해도 기존 알림에는 영향 없음
@@ -2708,8 +2711,17 @@ def main():
         send_pf_messages(out.get("krx_stock"), base_date, label, picked_inst)
     except Exception as e:
         print("연기금 TOP 40 처리 오류:", type(e).__name__, e)
-    if perf_msg and SEND_PERFORMANCE and (FORCE or now.hour >= 12):  # 성과 요약은 저녁 알림에만
-        tg_send_long(perf_msg, use_html=True)
+    # 결과 전송 완료 후 수익률 기록 갱신: 알림의 첫 도착을 지연시키지 않음.
+    try:
+        hist = load_history()
+        hist = update_returns(hist)
+        save_history(hist)
+        if SEND_PERFORMANCE and (FORCE or now.hour >= 12):
+            perf_msg = build_performance_message(hist)
+            if perf_msg:
+                tg_send_long(perf_msg, use_html=True)
+    except Exception as e:
+        print("성과 기록 처리 오류:", e)
     print("완료. 해당 종목:", len(results))
 
 
