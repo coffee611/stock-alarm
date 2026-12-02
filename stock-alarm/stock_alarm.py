@@ -8,7 +8,7 @@
   - 저녁 조건①②③은 KRX 실제 기관 순매수 거래대금, 유동성 필터는 전체 거래대금으로 판정
 알림 : 조건 1, 2, 3 각각 별도의 텔레그램 표 이미지 (기관 순매수 큰 순, 실패 시 글자 메시지로 대체)
 저녁 : 한국시간 18:30 GitHub 실행 → KRX 조회 → 검색 완료 즉시 전송 (19:00 대기 없음)
-추가 정보 : 박스 안 위치 / 급증일 가격 방향 / 60일선 방향(단순+엄격)
+추가 정보 : 박스 안 위치 / 급증일 가격 방향 / 60일선 방향 / 눌림목 후보·반등 시도
 성과 기록 : history/alerts.csv 에 알림 종목을 저장하고 5·10·20일 뒤 수익률을 자동 계산
 자료 신선도 : 매 실행마다 기준일/지연 여부를 history/freshness.csv 에 기록하고, 하루 이상 늦으면 알림에 경고 표시
 장중 점검 : MODE=intraday (11:30) - 전날 저녁 후보의 현재가·박스 돌파·거래대금 속도 (표 이미지 1장)
@@ -43,10 +43,18 @@ MA_PERIOD = 60          # 이동평균선 기간
 MA_FLAT_PCT = 2.0       # 60일선 20일 변화율이 ±2% 이내면 '횡보'
 MA_STRICT_DAYS = 14     # 엄격 기준: 20일 중 60일선이 전일보다 오른(내린) 날이 14일(70%) 이상
 
-# ⭐ 눌림목 패턴 (박스 하단 + 급증일 상승일 + 60일선 엄격 상승 + 종가가 60일선 근처)
-PULLBACK_BOX_MAX = 33       # 박스 위치 33% 이하(하단)
-PULLBACK_SPIKE_UP_MIN = 2   # 급증일 중 종가가 전일보다 오른 날 2일 이상
-PULLBACK_MA_GAP = 3.0       # 종가가 60일선 대비 ±3% 이내
+# ⭐ 눌림목 후보: 선행 상승 → 최근 고점 뒤 단기 조정 → 이동평균선 근접
+# 금액 검색 조건①②③과 별도 판정. 아래 수치는 눌림목 정의를 구현하기 위한 시험 기준값.
+PULLBACK_LOOKBACK = 40         # 선행 상승을 찾을 최근 거래일 구간
+PULLBACK_PEAK_LOOKBACK = 20    # 최근 고점은 마지막 20거래일 종가의 최고점
+PULLBACK_RISE_MIN = 8.0       # 선행 저점 → 이후 고점 상승률 최소 +8%
+PULLBACK_PEAK_DAYS_MIN = 2    # 고점 이후 2~8거래일 경과
+PULLBACK_PEAK_DAYS_MAX = 8
+PULLBACK_DROP_MIN = 3.0       # 해당 고점 대비 현 종가 조정률 3~10%
+PULLBACK_DROP_MAX = 10.0
+PULLBACK_MA_GAP = 3.0         # 종가가 20일선 또는 60일선 대비 ±3% 이내
+PULLBACK_REBOUND_DAYS = 3     # 반등 시도: 전일 상승 + 직전 3일 최고 종가 돌파
+PULLBACK_METHOD = "rise40_peak20_drop3to10_ma20or60_v2"
 
 BASIS_MODE = "institution_10d_value30_spike5"  # 기존 검색기록과 조건 변경일을 구분
 MIN_AVG_VALUE_EOK = 30  # 유동성: 최근 10일 전체 거래대금 일평균 30억원 이상
@@ -836,26 +844,72 @@ def analyze_rows(code, name, d21):
         "inst_sign": i_sign, "inst_streak": i_n, "inst_days": i_days,
         "ma_label": None, "ma_chg": None, "ma_up_days": None,
         "ma_dn_days": None, "ma_strict": "", "above_ma": None,
-        "ma_gap": None, "pullback": False,
+        "ma_gap": None, "ma20_gap": None, "pullback": False,
+        "pullback_structure": False, "pullback_rebound": False, "rebound_signal": False,
+        "pullback_stage": "", "pullback_support": "", "pullback_peak_days": None,
+        "pullback_rise": None, "pullback_drop": None,
     }, "ok", last_date
 
 
-# ---------------------------------------------------------------- 60일선 분석 (후보 종목만)
+# ---------------------------------------------------------------- 60일선·눌림목 분석 (후보 종목만)
+def pullback_price_structure(close):
+    """종가만으로 선행 상승·최근 고점·이후 단기 조정을 식별한다.
+
+    ① 직전 20거래일 최고 종가가 2~8거래일 전에 형성되어야 한다.
+    ② 고점 전에 있었던 최근 40거래일 최저 종가에서 고점까지 +8% 이상 올라야 한다.
+    ③ 현재 종가는 해당 고점보다 3~10% 낮아야 한다.
+    상승 추세·지지선 확인은 별도 is_pullback()에서 처리한다.
+    """
+    closes = pd.to_numeric(pd.Series(close), errors="coerce").reset_index(drop=True)
+    if len(closes) < PULLBACK_LOOKBACK or closes.isna().any() or (closes <= 0).any():
+        return None
+    last20 = closes.iloc[-PULLBACK_PEAK_LOOKBACK:]
+    # 현재/최근 종가가 더 높은데 과거 고점을 억지로 택하지 않도록 최근20일 '최고'를 사용.
+    peak_index = int(last20.idxmax())
+    days_since_peak = len(closes) - peak_index - 1
+    if not PULLBACK_PEAK_DAYS_MIN <= days_since_peak <= PULLBACK_PEAK_DAYS_MAX:
+        return None
+    before_peak = closes.iloc[max(0, len(closes) - PULLBACK_LOOKBACK):peak_index]
+    if before_peak.empty:
+        return None
+    trough = float(before_peak.min())
+    peak = float(closes.iloc[peak_index])
+    current = float(closes.iloc[-1])
+    rise_pct = (peak / trough - 1) * 100
+    drop_pct = (peak - current) / peak * 100
+    if rise_pct < PULLBACK_RISE_MIN or not PULLBACK_DROP_MIN <= drop_pct <= PULLBACK_DROP_MAX:
+        return None
+    return {"pullback_peak_days": days_since_peak,
+            "pullback_rise": rise_pct, "pullback_drop": drop_pct}
+
+
 def enrich_ma(r):
-    """60일선 방향(단순: 20일 변화율 / 엄격: 20일 중 상승일 수)과 종가 위치"""
-    need = MA_PERIOD + WINDOW  # 80일치
+    """기존 60일선 방향 + 20일선/60일선 지지와 눌림목 가격 구조 판정."""
+    need = MA_PERIOD + WINDOW  # 60일선의 직전 20일 변화율까지 구하기 위한 80거래일
     df = get_history(r["code"], need)
-    if df is None or len(df) < MA_PERIOD:
+    if df is None or len(df) < MA_PERIOD or "close" not in df.columns:
         r["ma_label"] = "부족"
         return
-    close = df["close"].reset_index(drop=True)
+    # 과거 기준일을 강제 재검색할 때 미래 가격으로 눌림목을 오판하지 않는다.
+    if "date" in df.columns and r.get("date"):
+        base = str(r["date"]).replace("-", "")
+        df = df[df["date"].astype(str).str.replace("-", "", regex=False) <= base]
+        if df.empty or str(df["date"].iloc[-1]).replace("-", "") != base:
+            r["ma_label"] = "부족"
+            return
+    close = pd.to_numeric(df["close"], errors="coerce").reset_index(drop=True)
+    if len(close) < MA_PERIOD or close.isna().any() or (close <= 0).any():
+        r["ma_label"] = "부족"
+        return
     ma = close.rolling(MA_PERIOD).mean()
+    ma20 = close.rolling(20).mean()
     r["above_ma"] = bool(close.iloc[-1] >= ma.iloc[-1])
-    r["ma_gap"] = float((close.iloc[-1] / ma.iloc[-1] - 1) * 100)  # 종가의 60일선 대비 거리(%)
-    if len(df) < need:
+    r["ma_gap"] = float((close.iloc[-1] / ma.iloc[-1] - 1) * 100)
+    r["ma20_gap"] = float((close.iloc[-1] / ma20.iloc[-1] - 1) * 100)
+    if len(close) < need:
         r["ma_label"] = "부족"
         return
-    chg = (ma.iloc[-1] / ma.iloc[-(WINDOW + 1)] - 1) * 100
+    chg = float((ma.iloc[-1] / ma.iloc[-(WINDOW + 1)] - 1) * 100)
     diffs = ma.diff().iloc[-WINDOW:]
     up_days, dn_days = int((diffs > 0).sum()), int((diffs < 0).sum())
     r["ma_chg"], r["ma_up_days"], r["ma_dn_days"] = chg, up_days, dn_days
@@ -869,27 +923,43 @@ def enrich_ma(r):
         r["ma_strict"] = "up"
     elif dn_days >= MA_STRICT_DAYS:
         r["ma_strict"] = "down"
+    # 눌림목 후보 판정의 가격 구조(선행 상승 → 고점 이후 조정)를 별도 기록.
+    price_pattern = pullback_price_structure(close)
+    if price_pattern is not None:
+        r.update(price_pattern)
+        r["pullback_structure"] = True
+    # 반등 시도는 당일 종가가 전일보다 상승하고 직전 3일 최고 종가를 돌파할 때.
+    r["rebound_signal"] = bool(close.iloc[-1] > close.iloc[-2]
+        and close.iloc[-1] > close.iloc[-(PULLBACK_REBOUND_DAYS + 1):-1].max())
 
 
 def is_pullback(r):
-    """⭐ 눌림목 패턴: 60일선이 꾸준히 오르는 추세에서 종가가 60일선 근처(±3%)까지 내려와 있고,
-    박스 하단이며, 기관 순매수금액 급증일에는 주가가 오른 날이 많았던 종목"""
-    gap = r.get("ma_gap")
-    return bool(gap is not None
-                and abs(gap) <= PULLBACK_MA_GAP
-                and r["box_pos"] <= PULLBACK_BOX_MAX
-                and r["spike_up"] >= PULLBACK_SPIKE_UP_MIN
-                and r["ma_label"] == "상승"
-                and r["ma_strict"] == "up")
+    """상승 추세 + 선행 상승·조정 + 20일선 또는 60일선 ±3% = 눌림목 후보."""
+    if (not r.get("pullback_structure") or r.get("ma_label") != "상승"
+            or r.get("ma_strict") != "up"):
+        return False
+    gap20, gap60 = r.get("ma20_gap"), r.get("ma_gap")
+    supports = []
+    if gap20 is not None and np.isfinite(gap20) and abs(gap20) <= PULLBACK_MA_GAP:
+        supports.append((abs(gap20), "20일선"))
+    if gap60 is not None and np.isfinite(gap60) and abs(gap60) <= PULLBACK_MA_GAP:
+        supports.append((abs(gap60), "60일선"))
+    if not supports:
+        return False
+    r["pullback_support"] = min(supports)[1]  # 더 가까운 지지선 표시
+    return True
 
 
 # ---------------------------------------------------------------- 성과 기록
 HIST_COLS = ["base_date", "code", "name", "conds", "n_conds", "close", "box_pos",
              "ma_label", "ma_chg", "ma_strict", "above_ma", "ma_gap", "spike_dir",
              "pullback2", "basis", "conds_vol", "conds_val", "conds_inst", "avg_val", "avg_inst_val", "avg_vol", "box_hi", "box_lo",
-             "inst_streak", "inst_amt", "inst_src", "inst_amt_est", "r5", "r10", "r20"]
+             "inst_streak", "inst_amt", "inst_src", "inst_amt_est", "r5", "r10", "r20",
+             "pullback_method", "pullback_stage", "pullback_support", "pullback_peak_days",
+             "pullback_rise", "pullback_drop"]
 NUM_COLS = ["n_conds", "close", "box_pos", "ma_chg", "ma_gap", "avg_val", "avg_inst_val", "avg_vol", "box_hi",
-            "box_lo", "inst_streak", "inst_amt", "inst_amt_est", "r5", "r10", "r20"]
+            "box_lo", "inst_streak", "inst_amt", "inst_amt_est", "r5", "r10", "r20",
+            "pullback_peak_days", "pullback_rise", "pullback_drop"]
 
 
 def load_history():
@@ -908,7 +978,8 @@ def load_history():
     for c in NUM_COLS:
         df[c] = pd.to_numeric(df[c], errors="coerce")
     for c in ("base_date", "code", "name", "conds", "ma_label", "ma_strict",
-              "above_ma", "spike_dir", "pullback2", "basis", "conds_vol", "conds_val", "conds_inst", "inst_src"):
+              "above_ma", "spike_dir", "pullback2", "basis", "conds_vol", "conds_val", "conds_inst", "inst_src",
+              "pullback_method", "pullback_stage", "pullback_support"):
         df[c] = df[c].fillna("").astype(str)
     # 이전(거래량 기준) 기록은 '거래량 기준으로 통과한 것'으로 간주해서 비교에 포함
     old = df["basis"] == ""
@@ -929,6 +1000,16 @@ def record_history(df, results):
     for r in results:
         key = (r["date"], r["code"])
         if key in seen:
+            # 수동 재실행 시 과거 '눌림목' 판정만 갱신. 기존 수익률·검색 이력은 유지.
+            matches = df.index[(df["base_date"] == r["date"]) & (df["code"] == r["code"])
+                               & (df["basis"] == BASIS_MODE)]
+            for idx in matches:
+                df.at[idx, "pullback2"] = "Y" if r.get("pullback") else "N"
+                df.at[idx, "pullback_method"] = PULLBACK_METHOD
+                df.at[idx, "pullback_stage"] = r.get("pullback_stage", "")
+                df.at[idx, "pullback_support"] = r.get("pullback_support", "")
+                for field in ("pullback_peak_days", "pullback_rise", "pullback_drop"):
+                    df.at[idx, field] = r.get(field)
             continue
         seen.add(key)
         rows.append({
@@ -948,6 +1029,12 @@ def record_history(df, results):
             else ("Y" if r["above_ma"] else "N"),
             "ma_gap": (round(r["ma_gap"], 2) if r.get("ma_gap") is not None else None),
             "spike_dir": r["spike_dir"], "pullback2": "Y" if r.get("pullback") else "N",
+            "pullback_method": PULLBACK_METHOD,
+            "pullback_stage": r.get("pullback_stage", ""),
+            "pullback_support": r.get("pullback_support", ""),
+            "pullback_peak_days": r.get("pullback_peak_days"),
+            "pullback_rise": round(r["pullback_rise"], 2) if r.get("pullback_rise") is not None else None,
+            "pullback_drop": round(r["pullback_drop"], 2) if r.get("pullback_drop") is not None else None,
             "inst_amt": round(r["inst_amt"], 1),
             "inst_src": "KRX실제" if r.get("inst_amt_act") else "추정",
             "inst_amt_est": round(r.get("inst_amt_est", r["inst_amt"]), 1),
@@ -1050,8 +1137,12 @@ def build_performance_message(df):
         ("급증일 매도세 우위", df[df["spike_dir"] == "매도세 우위"]),
         ("박스 상단(67%↑)", df[df["box_pos"] >= 67]),
         ("박스 하단(33%↓)", df[df["box_pos"] <= 33]),
-        ("⭐ 눌림목 패턴 (60일선 ±3%)", df[df["pullback2"] == "Y"]),
-        ("눌림목 아닌 종목 (비교용)", df[df["pullback2"] == "N"]),
+        ("⭐ 눌림목 후보 (신기준)", df[(df["pullback2"] == "Y") &
+                                    (df["pullback_method"] == PULLBACK_METHOD)]),
+        ("↗ 반등 시도 (신기준)", df[(df["pullback_stage"] == "반등 시도") &
+                                  (df["pullback_method"] == PULLBACK_METHOD)]),
+        ("눌림목 아닌 종목 (신기준 비교용)", df[(df["pullback2"] == "N") &
+                                          (df["pullback_method"] == PULLBACK_METHOD)]),
         ("종가 60일선 대비 -10% 이하", df[g <= -10]),
         ("종가 60일선 대비 -10~-3%", df[(g > -10) & (g <= -3)]),
         ("종가 60일선 대비 -3~0%", df[(g > -3) & (g <= 0)]),
@@ -1215,10 +1306,11 @@ def send_condition_messages(results, total, nodata, base_date, source_label=""):
         n3 = sum(1 for r in items if len(r["hits"]) >= 3)
         n2 = sum(1 for r in items if len(r["hits"]) == 2)
         npb = sum(1 for r in items if r.get("pullback"))
+        nrb = sum(1 for r in items if r.get("pullback_rebound"))
         tier_txt = ""
         if n3 or n2 or npb:
             parts = ([f"🔴 3개충족 {n3}"] if n3 else []) + ([f"🟠 2개충족 {n2}"] if n2 else []) \
-                + ([f"⭐ 눌림목 {npb}"] if npb else [])
+                + ([f"⭐ 눌림목 {npb}"] if npb else []) + ([f"↗ 반등시도 {nrb}"] if nrb else [])
             tier_txt = " (" + " · ".join(parts) + ")"
 
         header = (f"{icon} <b>{title}</b> | {esc(desc)}\n"
@@ -1233,8 +1325,11 @@ def send_condition_messages(results, total, nodata, base_date, source_label=""):
         for n, r in enumerate(shown, 1):
             icon_t, label_t = tier(r)
             mark = (f"{icon_t} " if icon_t else "") + ("⭐ " if r.get("pullback") else "")
-            pb_line = (f"⭐ <b>눌림목 패턴</b> (박스 하단 · 급증일 ▲{r['spike_up']}일 · "
-                       f"60일선 엄격 상승 · 종가 60일선 대비 {r['ma_gap']:+.1f}%)\n" if r.get("pullback") else "")
+            mark += "↗ " if r.get("pullback_rebound") else ""
+            pb_line = (f"⭐ <b>{esc(r.get('pullback_stage') or '눌림목 후보')}</b> "
+                       f"(선행 +{r['pullback_rise']:.1f}% → 고점 {r['pullback_peak_days']}일 전 → "
+                       f"현재 -{r['pullback_drop']:.1f}% · {r['pullback_support']} 근접)\n"
+                       if r.get("pullback") else "")
             strong_line = (f"{icon_t} <b>{label_t}: 조건{'·'.join(map(str, r['hits']))}</b>\n"
                            if icon_t else "")
             blocks.append(
@@ -1256,8 +1351,11 @@ def send_condition_messages(results, total, nodata, base_date, source_label=""):
             footer.append(f"… 외 {len(items) - len(shown)}종목 (상위 {len(shown)}개만 표시)")
         if k == 3:
             footer.append("🔴 = 조건 3개 모두 충족 / 🟠 = 조건 2개 충족 (규칙 기반 신호)\n"
-                          f"⭐ = 눌림목 패턴: 박스 하단({PULLBACK_BOX_MAX}%↓) + 급증일 ▲{PULLBACK_SPIKE_UP_MIN}일↑ "
-                          f"+ 60일선 엄격 상승 + 종가 60일선 ±{PULLBACK_MA_GAP:g}% 이내\n"
+                          f"⭐ = 눌림목 후보: 40일 내 선행 +{PULLBACK_RISE_MIN:g}%↑ / 고점 후 "
+                          f"{PULLBACK_PEAK_DAYS_MIN}~{PULLBACK_PEAK_DAYS_MAX}일 / 고점 대비 "
+                          f"-{PULLBACK_DROP_MIN:g}~-{PULLBACK_DROP_MAX:g}% / "
+                          f"상승 60일선 + 20·60일선 ±{PULLBACK_MA_GAP:g}%\n"
+                          f"↗ = 반등 시도: 눌림목 후보 중 전일 대비 상승 + 직전 {PULLBACK_REBOUND_DAYS}일 최고 종가 돌파\n"
                           "🧭 박스 위치: 0%=박스 하단, 100%=박스 상단 (종가 기준)\n"
                           "📊 급증일 방향: 급증일 종가가 전일보다 올랐으면 ▲, 내렸으면 ▼\n"
                           f"📈 60일선: 20일 변화율 ±{MA_FLAT_PCT:g}% 기준 / "
@@ -1413,7 +1511,7 @@ def render_condition_image(k, chunk, start_rank, n_items, n_hidden, total, nodat
     head2(R_VAL, "기관 순매수", sub, "right")
     head2(R_BOXP, "박스 위치", "(0%=하단)", "right")
     head2(C_MA, "60일선", "(20일 변화)", "center")
-    head2(R_GAP, "종가 vs", "60일선", "right")
+    head2(R_GAP, "종가 vs", "지지선", "right")
 
     for i, r in enumerate(chunk):
         top = y0 + HEAD_H + i * ROW
@@ -1448,7 +1546,7 @@ def render_condition_image(k, chunk, start_rank, n_items, n_hidden, total, nodat
                 d.ellipse((cx - 10, cy - 10, cx + 10, cy + 10), fill=col)
             else:
                 draw_star(d, cx, cy, 14, col)
-        nm = r["name"]
+        nm = ("↗ " if r.get("pullback_rebound") else "") + r["name"]
         while tw(nm, f_bold) > 210 and len(nm) > 2:
             nm = nm[:-1]
         if nm != r["name"]:
@@ -1500,14 +1598,19 @@ def render_condition_image(k, chunk, start_rank, n_items, n_hidden, total, nodat
         else:
             put(C_MA, cy, "–", f_body, GRAY, "center")
 
-        # 종가 vs 60일선: ±3% 이내(눌림목 구간)는 금색 알약
-        gap = r.get("ma_gap")
-        if gap is None:
+        # 후보는 실제로 가까운 지지선(20일/60일) 표시, 일반 종목은 60일선 거리 표시.
+        gap60 = r.get("ma_gap")
+        if r.get("pullback") and r.get("pullback_support"):
+            support20 = r["pullback_support"] == "20일선"
+            near_gap = r.get("ma20_gap") if support20 else gap60
+            text = f"{'20일' if support20 else '60일'} {near_gap:+.1f}%"
+            draw_pill(d, text, f_head, R_GAP, cy, INK, GOLD, "right", padx=6)
+        elif gap60 is None:
             put(R_GAP, cy, "–", f_body, GRAY, "right")
-        elif abs(gap) <= PULLBACK_MA_GAP:
-            draw_pill(d, f"{gap:+.1f}%", f_bold, R_GAP, cy, INK, GOLD, "right", padx=9)
         else:
-            put(R_GAP, cy, f"{gap:+.1f}%", f_body, RED if gap > 0 else BLUE, "right")
+            put(R_GAP, cy, f"60일 {gap60:+.1f}%", f_head,
+                RED if gap60 > PULLBACK_MA_GAP else BLUE if gap60 < -PULLBACK_MA_GAP else GRAY,
+                "right")
 
     # 범례 + 안내
     ly = y0 + HEAD_H + ROW * len(chunk) + 28
@@ -1519,7 +1622,7 @@ def render_condition_image(k, chunk, start_rank, n_items, n_hidden, total, nodat
     put(x + 25, ly, "조건 2개 충족", f_small, INK)
     x += 25 + tw("조건 2개 충족", f_small) + 22
     draw_star(d, x + 9, ly, 12, GOLD)
-    put(x + 28, ly, "눌림목 (노란 줄): 박스 하단 · 급증일 상승 · 60일선 엄격 상승 · 종가 60일선 근처", f_small, INK)
+    put(x + 28, ly, "⭐ 눌림목 후보: 선행 상승→단기 조정→20·60일선 근접 / ↗ 반등 시도: 직전 3일 최고 종가 돌파", f_small, INK)
     fy = ly + 30
     for j, line in enumerate(foot_lines):
         put(24, fy + 24 * j, line, f_small, GRAY)
@@ -2368,8 +2471,8 @@ def render_intraday_image(rows, shown, base_date, now_txt, n_cand):
     put(x + 22, ly, "2개 충족", f_small, INK)
     x += 22 + tw("2개 충족", f_small) + 20
     draw_star(d, x + 8, ly, 10, GOLD)
-    put(x + 24, ly, "눌림목", f_small, INK)
-    x += 24 + tw("눌림목", f_small) + 24
+    put(x + 24, ly, "눌림목 후보", f_small, INK)
+    x += 24 + tw("눌림목 후보", f_small) + 24
     d.rectangle((x, ly - 8, x + 16, ly + 8), fill=YEL, outline=LINE)
     put(x + 22, ly, "박스 상단 돌파", f_small, INK)
     x += 22 + tw("박스 상단 돌파", f_small) + 20
@@ -2686,7 +2789,11 @@ def main():
             print("60일선 분석 오류", r["code"], e)
             r["ma_label"] = "부족"
         r["pullback"] = is_pullback(r)
-    print("⭐ 눌림목 패턴:", sum(1 for r in results if r["pullback"]), "종목")
+        r["pullback_rebound"] = bool(r["pullback"] and r.get("rebound_signal"))
+        r["pullback_stage"] = ("반등 시도" if r["pullback_rebound"] else
+                              "눌림목 후보" if r["pullback"] else "")
+    print("⭐ 눌림목 후보:", sum(1 for r in results if r["pullback"]), "종목 / ↗ 반등 시도:",
+          sum(1 for r in results if r["pullback_rebound"]), "종목")
 
     # 이번 검색 결과는 먼저 저장(다음날 11:30 장중 점검에도 사용).
     # 과거 종목의 5/10/20일 수익률 갱신은 API 조회가 오래 걸릴 수 있으므로
