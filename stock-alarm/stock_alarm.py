@@ -2061,10 +2061,12 @@ def render_condition_mobile_image(k, chunk, start_rank, n_items, n_hidden,
     except Exception as exc:
         print("Pillow 불러오기 실패:", exc)
         return None
+    # 동시 순매수표의 강조 글자(22 굵게)보다 작지 않게 모바일 수치를 표시한다.
+    # 카드의 종목명·수급 수치는 기존 26 굵게를 유지해 가독성을 확보한다.
     ft = load_font(34, True)
     fb = load_font(26, True)
     f = load_font(22, True)
-    fs = load_font(20, True)
+    fs = load_font(22, True)
     fm = load_font(18, True)
     if not all((ft, fb, f, fs, fm)):
         print("모바일 이미지용 한글 폰트를 찾지 못했습니다.")
@@ -2204,12 +2206,14 @@ def render_condition_compact_image(k, chunk, start_rank, n_items, n_hidden,
         from PIL import Image, ImageDraw
     except ImportError:
         return None
-    title_font, sub_font = load_font(30, True), load_font(18, True)
-    head_font, body_font, bold_font = load_font(19, True), load_font(22, True), load_font(22, True)
-    small_font = load_font(16, True)
+    # 기관·연기금 동시 순매수표와 동일한 서체 기준: 제목30 굵게, 헤더17,
+    # 일반21, 종목명/주요 숫자22 굵게, 주석15. 표의 핵심 값은 모두 강조 서체.
+    title_font, sub_font = load_font(30, True), load_font(19)
+    head_font, body_font, bold_font = load_font(17), load_font(21), load_font(22, True)
+    small_font = load_font(15)
     if not all((title_font, sub_font, head_font, body_font, bold_font, small_font)):
         return None
-    W, TOP_H, HEAD_H, ROW = 1530, 150, 68, 58
+    W, TOP_H, HEAD_H, ROW = 1530, 150, 70, 58
     NAVY, GRAY, RED, BLUE, LINE = (31, 47, 75), (107, 121, 140), (185, 39, 45), (40, 99, 185), (230, 234, 240)
     BG = (247, 249, 252)
     notes=["기준일 기관 순매수(당일)·10일 누적은 KRX 순매수 거래대금(억) / 연속 매수·매도는 최신 거래일부터 계산",
@@ -2276,17 +2280,18 @@ def render_condition_compact_image(k, chunk, start_rank, n_items, n_hidden,
             d.rectangle((0,top,7,top+ROW),fill=accent)
         put(col["rank"],cy,start_rank+i,body_font,GRAY,"center")
         name=str(r["name"])
-        while name and w(name,bold_font)>247:name=name[:-1]
+        # 종목명과 현재가가 겹치지 않도록 전용 셀 너비를 제한한다.
+        while name and w(name+"…",bold_font)>205:name=name[:-1]
         if name!=str(r["name"]):name=name.rstrip()+"…"
         put(col["name"],cy,name,bold_font,NAVY)
-        put(col["price"],cy,f"{int(r['close']):,}",body_font,NAVY,"right")
+        put(col["price"],cy,f"{int(r['close']):,}",bold_font,NAVY,"right")
         val=r.get("inst_amt1")
         today="–" if val is None or not np.isfinite(float(val)) else f"{float(val):+,.0f}"
         put(col["daily"],cy,today,bold_font,color(float(val)) if val is not None and np.isfinite(float(val)) else GRAY,"right")
         amt=float(r.get("inst_amt10",0))
         put(col["tenday"],cy,f"{amt:+,.0f}",bold_font,color(amt),"right")
         st=inst_streak_text(r)
-        put(col["streak"],cy,st,body_font,RED if r.get("inst_sign",0)>0 else BLUE if r.get("inst_sign",0)<0 else GRAY,"center")
+        put(col["streak"],cy,st,bold_font,RED if r.get("inst_sign",0)>0 else BLUE if r.get("inst_sign",0)<0 else GRAY,"center")
         put(col["metric"],cy,metric(r),bold_font,RED,"right")
         marks=hit_marks(r)
         put(col["hits"],cy,marks,bold_font,TECH_RED if n_hits>=3 else (196, 111, 27) if n_hits==2 else NAVY)
@@ -2399,8 +2404,9 @@ def render_top40_image(chunk, start_rank, caps, base_date, source_label, actual=
     except Exception as exc:
         print("Pillow 불러오기 실패:", exc)
         return None
-    f_title, f_sub = load_font(30, True), load_font(18)
-    f_head, f_body, f_bold = load_font(17), load_font(20), load_font(21, True)
+    # 기관·연기금 동시 순매수 표의 글꼴 크기·굵기를 공통 적용.
+    f_title, f_sub = load_font(30, True), load_font(19)
+    f_head, f_body, f_bold = load_font(17), load_font(21), load_font(22, True)
     f_small = load_font(15)
     if not all([f_title, f_sub, f_head, f_body, f_bold, f_small]):
         print("한글 글꼴을 찾지 못했습니다")
@@ -2408,7 +2414,7 @@ def render_top40_image(chunk, start_rank, caps, base_date, source_label, actual=
 
     RED, BLUE, INK, GRAY = (217, 58, 58), (47, 111, 214), (29, 29, 31), (130, 138, 151)
     BG, LINE, PINK, SOFTPINK = (246, 247, 249), (232, 234, 238), (253, 237, 237), (255, 246, 246)
-    W, ROW, TOP_H, HEAD_H = 1510, 48, 144, 72
+    W, ROW, TOP_H, HEAD_H = 1510, 54, 144, 72
     who = CUR_TOP["who"]
     title = f"{who} 순매수 금액 TOP {TOP_N}"
     amt_source = (f"KRX {CUR_TOP['inv']} 실제 순매수 거래대금" if actual
@@ -2502,9 +2508,9 @@ def render_top40_image(chunk, start_rank, caps, base_date, source_label, actual=
         if cap:
             pct = m['amt'] / cap * 100
             if pct >= 1.0:
-                draw_pill(d, f"{pct:.2f}%", f_body, R_PCT, cy, (255,255,255), RED, "right", padx=8)
+                draw_pill(d, f"{pct:.2f}%", f_bold, R_PCT, cy, (255,255,255), RED, "right", padx=8)
             else:
-                put(R_PCT, cy, f"{pct:.2f}%", f_body, INK, "right")
+                put(R_PCT, cy, f"{pct:.2f}%", f_bold, INK, "right")
         else:
             put(R_PCT, cy, "–", f_body, GRAY, "right")
         n, sg = m["streak"], m["sign"]
@@ -2512,12 +2518,12 @@ def render_top40_image(chunk, start_rank, caps, base_date, source_label, actual=
         if sg and n:
             stxt = f"{n}{plus}일 {'매수' if sg > 0 else '매도'}"
             fg, pale = ((177, 24, 24), (255,223,223)) if sg > 0 else (BLUE, (221,233,255))
-            draw_pill(d, stxt, f_body, C_STREAK, cy, fg, pale, "center", padx=8)
+            draw_pill(d, stxt, f_bold, C_STREAK, cy, fg, pale, "center", padx=8)
         else:
             put(C_STREAK, cy, "보합", f_body, GRAY, "center")
-        put(R_DAY, cy, f"{m['day']:+.1f}%", f_body, val_color(m['day']), "right")
-        put(R_CHG, cy, f"{m['chg5']:+.1f}%", f_body, val_color(m['chg5']), "right")
-        put(X_SECTOR, cy, shorten(top40_sector_theme(code), f_body, W-X_SECTOR-25), f_body, GRAY)
+        put(R_DAY, cy, f"{m['day']:+.1f}%", f_bold, val_color(m['day']), "right")
+        put(R_CHG, cy, f"{m['chg5']:+.1f}%", f_bold, val_color(m['chg5']), "right")
+        put(X_SECTOR, cy, shorten(top40_sector_theme(code), f_bold, W-X_SECTOR-25), f_bold, GRAY)
 
     foot_y = y0 + HEAD_H + ROW * len(chunk) + 23
     for i, line in enumerate(footlines):
@@ -3629,4 +3635,3 @@ def main():
 
 if __name__ == "__main__":
     main()
-
