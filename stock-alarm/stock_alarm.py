@@ -7,7 +7,7 @@
   - 종가/거래량/전체 거래대금/기관 순매수량/기관 순매수 거래대금
   - 저녁 조건①②③은 KRX 실제 기관 순매수 거래대금, 유동성 필터는 전체 거래대금으로 판정
 알림 : 조건 1, 2, 3 각각 별도의 텔레그램 표 이미지 (기관 순매수 큰 순, 실패 시 글자 메시지로 대체)
-저녁 : 한국시간 17:30 GitHub 실행 → KRX 조회 → 검색 완료 즉시 전송 (대기 없음)
+저녁 : 한국시간 17:00 GitHub 실행 → KRX 조회 → 검색 완료 즉시 전송 (대기 없음)
 추가 정보 : 박스 안 위치 / 급증일 가격 방향 / 60일선 방향 / 눌림목 후보·반등 시도
 성과 기록 : history/alerts.csv 에 알림 종목을 저장하고 5·10·20일 뒤 수익률을 자동 계산
 자료 신선도 : 매 실행마다 기준일/지연 여부를 history/freshness.csv 에 기록하고, 하루 이상 늦으면 알림에 경고 표시
@@ -37,7 +37,7 @@ COND1_RATIO = 0.30      # 조건1: 최근 10일 후반 5일 평균 기관 순매
 COND1_FIRST_MIN_EOK = 1.0  # 조건1: 전반 5일 평균 기관 순매수금액이 최소 +1억원일 때만 증가율 판정
 COND2_RISE_DAYS = 5     # 조건2: 최근 10일 안의 전일 대비 9개 구간 중 순매수금액 증가 5회 이상(증가일 양수)
 COND3_MULT = 2.0        # 조건3: 최근 10일 기관 일평균 순매수금액의 2배 이상이며
-COND3_COUNT = 3         #        하루 최소 +5억원 순매수한 날이 최근 10일 중 3회 이상
+COND3_COUNT = 4         #        하루 최소 +5억원 순매수한 날이 최근 10일 중 4회 이상
 MIN_INST_SPIKE_EOK = 5  # 조건3: 급증일의 기관 일별 순매수금액 최소 +5억원
 
 MA_PERIOD = 60          # 이동평균선 기간
@@ -57,7 +57,7 @@ PULLBACK_MA_GAP = 3.0         # 종가가 20일선 또는 60일선 대비 ±3% �
 PULLBACK_REBOUND_DAYS = 3     # 반등 시도: 전일 상승 + 직전 3일 최고 종가 돌파
 PULLBACK_METHOD = "rise40_peak20_drop3to10_ma20or60_v2"
 
-BASIS_MODE = "institution_10d_value30_cond1min1_spike3_v3"  # 변경된 검색식과 이전 성과기록 분리
+BASIS_MODE = "institution_10d_value30_cond1min1_spike4_v4"  # 변경된 검색식과 이전 성과기록 분리
 MIN_AVG_VALUE_EOK = 30  # 유동성: 최근 10일 전체 거래대금 일평균 30억원 이상
 USE_INSTITUTION = True  # True: 기관 20일 누적 순매수금액이 양수인 종목만
 PER_MARKET_COUNT = 400  # 코스피/코스닥 각각 시가총액 상위 몇 종목을 검사할지 (우선주는 이 외에 추가)
@@ -132,7 +132,7 @@ SEND_PF = True          # 연기금 순매수 TOP 40 + 기관·연기금 겹침 
 OVERLAP_RANK = 20       # 겹침 종목: 기관 TOP N 과 연기금 TOP N 에 모두 든 종목
 TOP_FORMAT = "image"    # TOP 40 표시 방식: image(표 이미지) / text(글자) / both  (이미지가 실패하면 자동으로 글자로 대체)
 COND_FORMAT = "image"   # 조건 1·2·3 표시 방식: image(표 이미지) / text(글자) / both  (이미지가 실패하면 자동으로 글자로 대체)
-COND_IMAGE_STYLE = "auto"     # auto: 8종목 이하 모바일 카드 / 9종목 이상 압축 표 (classic, mobile도 가능)
+COND_IMAGE_STYLE = "grouped"  # grouped: 조건 ①②③을 하나의 표 이미지에 묶어 전송(전체 종목 분할, 중복 조건 표시)
 MOBILE_ROWS_PER_IMAGE = 8     # 모바일 사진 1장당 종목 수 (8개 = 글씨 크기 및 가로 겹침 개선)
 CODE_RE = re.compile(r"^[0-9A-Z]{6}$")
 BASIS_ON = {"vol": False, "val": True}  # 기존 표 구조의 val 칸을 기관 순매수금액 지표로 재사용
@@ -728,7 +728,7 @@ def basis_metrics(series21):
        5회 이상. 10일 내부 9개 비교만 사용하며, 증가일 값이 양수여야 함.
        (예: -5억→-2억은 증가로 세지 않고 -5억→+2억은 증가로 인정.)
     ③ 최근 10일 기관 일평균 순매수금액이 양수일 때, 일별 순매수금액이
-       그 평균의 2배이면서 최소 +5억원 이상인 날이 3회 이상.
+       그 평균의 2배이면서 최소 +5억원 이상인 날이 4회 이상.
     반환 mask는 기존 20일 박스권·급증일 가격방향 기능과 호환되도록
     20개 길이로 만들고 뒤쪽 10거래일에만 급증일을 표시한다.
     """
@@ -1714,6 +1714,10 @@ def send_weekly_tech_guide(now, base_date):
 
 
 def send_condition_messages(results, total, nodata, base_date, source_label=""):
+    if COND_FORMAT in ("image", "both") and COND_IMAGE_STYLE == "grouped":
+        send_grouped_condition_messages(results, total, nodata, base_date, source_label)
+        if COND_FORMAT == "image":
+            return
     now = dt.datetime.now(KST).strftime("%Y-%m-%d %H:%M")
     for k in (1, 2, 3):
         icon, title, desc = COND_INFO[k]
@@ -2330,17 +2334,217 @@ def send_condition_images(k, shown, n_items, total, nodata, base_date, source_la
     return sent_or_fallback
 
 
+
+# ---------------------------------------------------------------- 조건 ①·②·③ 통합 가로표
+# 이미지 한 장에 3개 조건 섹션을 순서대로 표시하고 종목이 많으면 다음 이미지로 분할한다.
+# 표 열은 기존 압축 표형과 동일(종목/현재가/당일 기관/10일 기관/기관 연속/조건값/충족조건/기술 판단).
+GROUP_ROWS_PER_IMAGE = 15
+
+
+def grouped_condition_pages(results, limit=GROUP_ROWS_PER_IMAGE):
+    """3조건을 되도록 매 사진에 함께 배치. 조건별 순위·전체 종목·중복 표시를 보존.
+
+    각 조건의 남은 종목에 한 행씩 차례로 배정하므로 3조건 모두 있다면
+    첫 장에는 조건마다 약 5종목씩 들어갑니다. 조건별로 10일 순매수 내림차순.
+    """
+    if limit < 1:
+        raise ValueError("페이지당 종목 수는 1 이상이어야 합니다")
+    data = {k: sorted((r for r in results if k in r.get("hits", [])),
+                      key=lambda r: r.get("inst_amt10", 0), reverse=True)
+            for k in (1, 2, 3)}
+    cursors = {k: 0 for k in (1, 2, 3)}
+    pages = []
+    while any(cursors[k] < len(data[k]) for k in (1, 2, 3)):
+        selected = {k: [] for k in (1, 2, 3)}
+        used = 0
+        # 한 장에 최대 limit개의 종목을 조건별로 번갈아 넣는다.
+        while used < limit:
+            filled = False
+            for k in (1, 2, 3):
+                if used >= limit:
+                    break
+                if cursors[k] < len(data[k]):
+                    selected[k].append(data[k][cursors[k]])
+                    cursors[k] += 1
+                    used += 1
+                    filled = True
+            if not filled:
+                break
+        page=[]
+        for k in (1,2,3):
+            chunk=selected[k]
+            if chunk:
+                start=cursors[k]-len(chunk)+1
+                page.append((k,start,len(data[k]),chunk))
+            elif not pages:  # 첫 사진에 빈 조건도 표시
+                page.append((k,0,0,[]))
+        pages.append(page)
+    return pages or [[(1,0,0,[]),(2,0,0,[]),(3,0,0,[])]]
+
+
+def render_grouped_conditions_page(sections, base_date, source_label, page_no, page_total, total, nodata):
+    """첨부된 텔레그램 통합표 형태. 섹션 색상과 행별 중복조건 명시. 모든 글꼴 나눔고딕."""
+    try:
+        from PIL import Image, ImageDraw
+    except Exception:
+        return None
+    ft, fs, fh, fb, fnote = (load_font(35, True), load_font(22, True),
+                              load_font(21, True), load_font(25, True), load_font(18))
+    if not all((ft, fs, fh, fb, fnote)):
+        print("나눔고딕 폰트 없음: 폰트 설치 후 다시 시도하세요 (fonts-nanum)")
+        return None
+    W, LEFT, TOP, BAND, HEADER, ROW = 1790, 24, 142, 64, 62, 66
+    NAVY, INK, GRAY, RED, BLUE = (22, 43, 69), (37, 46, 60), (107, 117, 129), (194, 39, 48), (35, 101, 186)
+    PALETTE={1:((222,236,255),(30,106,199)),
+             2:((232,223,253),(112,70,178)),
+             3:((255,221,235),(209,44,107))}
+    LINE=(225,231,239)
+    # Calculate exact height based on section count for variable group/page sizes.
+    sect_h = sum(BAND+HEADER+(max(len(chunk),1))*ROW for _,_,_,chunk in sections)
+    foot = ["종목명 앞 빨강 점=3조건 동시충족 / 주황 점=2조건 동시충족 (충족조건 열에서 번호 확인)",
+            "각 조건의 종목은 기관 10일 누적 순매수 큰 순 · 당일 수급은 해당 기준일 자료",
+            "기술적 판단은 보조지표이며 실제 상승 가능성을 보장하지 않습니다"]
+    if NOTES_EXTRA.get("provisional"):
+        foot.insert(1,"20시 최종 확정 전 기관 수급은 잠정 자료입니다")
+    if nodata:
+        foot.append(f"자료 미흡/수집 실패 제외: {nodata}종목")
+    temp=ImageDraw.Draw(Image.new("RGB",(5,5)))
+    footlines=[]
+    for note in foot:
+        footlines.extend(wrap_px(temp,note,fnote,W-2*LEFT))
+    FOOT_H=55+len(footlines)*27
+    H=TOP+sect_h+FOOT_H
+    img=Image.new("RGB",(W,H),"white")
+    d=ImageDraw.Draw(img)
+
+    def tw(s,font): return d.textlength(str(s),font=font)
+    def put(x,y,s,font,color=INK,align="left"):
+        s=str(s)
+        x0 = x if align=="left" else x-tw(s,font) if align=="right" else x-tw(s,font)/2
+        d.text((x0,y),s,font=font,fill=color,anchor="lm")
+    def shrink(s,font,maxw):
+        s=str(s)
+        if tw(s,font)<=maxw:return s
+        while s and tw(s+"…",font)>maxw:s=s[:-1]
+        return s+"…"
+    def amount(x,y,value):
+        try:
+            v=float(value)
+            if not np.isfinite(v): raise ValueError("not finite")
+            put(x,y,f"{v:+,.0f}",fb,RED if v>0 else BLUE if v<0 else GRAY,"right")
+        except (ValueError,TypeError):
+            put(x,y,"–",fb,GRAY,"right")
+
+    # TOP navy header
+    d.rounded_rectangle((12,10,W-12,91),radius=18,fill=NAVY)
+    put(40,51,"Stock Alarm | 조건 ①·②·③ 검색 결과",ft,"white")
+    put(W-40,51,f"{base_date}  |  {page_no}/{page_total}장",fs,(225,237,255),"right")
+    put(26,117,f"전체 검사 {total}종목 · 조건별 동시충족 표시 · 기관 10일 누적 기준 정렬",fs,GRAY)
+    # Column edges: rank/name/price/daily/ten/streak/metric/hits/judgment
+    edges=(20,83,412,550,702,866,1015,1171,1364,W-20)
+    centers=[(edges[i]+edges[i+1])/2 for i in range(9)]
+    head=("#","종목명","현재가(원)","당일 기관(억)","기관 10일(억)","기관 연속","조건값","충족조건","기술적 판단")
+    y=TOP
+    for k, start_rank, n_items, chunk in sections:
+        pale,strong=PALETTE[k]
+        d.rounded_rectangle((LEFT,y+3,W-LEFT,y+BAND-4),radius=10,fill=pale)
+        desc={1:f"후반 5일 기관 순매수 평균 +{COND1_RATIO*100:.0f}% (전반 평균 ≥{COND1_FIRST_MIN_EOK:g}억)",
+              2:f"최근 10일 중 전일 대비 기관 순매수 증가 {COND2_RISE_DAYS}회 (연속 불필요)",
+              3:f"최근 10일 평균 2배·일별 최소 {MIN_INST_SPIKE_EOK:g}억 급증 {COND3_COUNT}회"}[k]
+        d.rounded_rectangle((LEFT+14,y+10,LEFT+152,y+BAND-11),radius=10,fill=strong)
+        put(LEFT+83,y+BAND/2,f"조건 {k}",fs,"white","center")
+        # descriptions are left aligned, count right-aligned
+        put(LEFT+172,y+BAND/2,desc,fs,INK)
+        count_txt=(f"전체 {n_items}종목 · {start_rank}~{start_rank+len(chunk)-1}위" if chunk else "해당 0종목")
+        put(W-LEFT-14,y+BAND/2,count_txt,fh,strong,"right")
+        y+=BAND
+        d.rectangle((LEFT,y,W-LEFT,y+HEADER),fill=(241,245,250))
+        for ix,s0 in enumerate(head):
+            x = edges[ix]+12 if ix in (1,8) else centers[ix]
+            put(x,y+HEADER/2,s0,fh,GRAY,"left" if ix in (1,8) else "center")
+        y+=HEADER
+        if not chunk:
+            put(W/2,y+ROW/2,"해당 종목이 없습니다",fs,GRAY,"center")
+            y+=ROW
+            continue
+        for ix,r in enumerate(chunk):
+            rank=start_rank+ix
+            if ix%2:
+                d.rectangle((LEFT,y,W-LEFT,y+ROW),fill=(250,251,253))
+            d.line((LEFT,y+ROW,W-LEFT,y+ROW),fill=LINE,width=1)
+            cy=y+ROW/2
+            put(centers[0],cy,str(rank),fb,GRAY,"center")
+            # duplicate conditions marked BEFORE stock name with color dot only; numbers remain in hit-condition column.
+            hits=sorted(set(int(q) for q in r.get("hits",[]) if q in (1,2,3)))
+            name_left=edges[1]+12
+            if len(hits)>=2:
+                dot=TECH_RED if len(hits)==3 else (225,130,33)
+                d.ellipse((name_left,cy-10,name_left+20,cy+10),fill=dot)
+                name_left+=30  # 빨강/주황 ●만 표시, ①②③ 숫자 접두어 삭제
+            name_max=edges[2]-12-name_left
+            put(name_left,cy,shrink(r.get("name",""),fb,name_max),fb,INK)
+            put(edges[3]-12,cy,f"{int(r.get('close',0)):,}",fb,INK,"right")
+            amount(edges[4]-12,cy,r.get("inst_amt1"))
+            amount(edges[5]-12,cy,r.get("inst_amt10"))
+            st=inst_streak_text(r)
+            st_color=RED if r.get("inst_sign",0)>0 else BLUE if r.get("inst_sign",0)<0 else GRAY
+            put(centers[5],cy,shrink(st,fb,edges[6]-edges[5]-14),fb,st_color,"center")
+            valstr=metric_of(r,"val",k)[0]
+            # 조건값은 한눈에 보이도록 테두리 박스로 강조
+            metric_l = edges[6] + 12
+            metric_r = edges[7] - 12
+            d.rounded_rectangle((metric_l, cy-19, metric_r, cy+19), radius=11, outline=strong, width=2, fill=(255,255,255))
+            put((metric_l+metric_r)/2,cy,shrink(valstr,fb,metric_r-metric_l-18),fb,RED,"center")
+            marks=hit_marks(r)
+            col=(TECH_RED if len(hits)==3 else (210,116,30) if len(hits)==2 else GRAY)
+            put(centers[7],cy,marks,fb,col,"center")
+            label, labelcolor=tech_label(r)
+            label=label_plain(label)
+            put(edges[8]+12,cy,shrink(label,fb,edges[9]-edges[8]-20),fb,labelcolor)
+            y+=ROW
+    # footer
+    y+=23
+    d.line((LEFT,y-9,W-LEFT,y-9),fill=LINE,width=2)
+    for i,line in enumerate(footlines):
+        put(LEFT,y+i*27,line,fnote,GRAY)
+    import io
+    b=io.BytesIO()
+    img.save(b,format="PNG",optimize=True)
+    return b.getvalue()
+
+
+def send_grouped_condition_messages(results,total,nodata,base_date,source_label=""):
+    """조건별 3개 표를 묶어서 전송. 실패한 페이지만 문자 대체하며 전종목을 유지합니다."""
+    pages=grouped_condition_pages(results)
+    now=dt.datetime.now(KST).strftime("%Y-%m-%d %H:%M")
+    for i,sections in enumerate(pages,1):
+        counts=[sum(1 for r in results if k in r.get("hits",[])) for k in (1,2,3)]
+        caption=(f"📊 <b>Stock Alarm | 조건①②③ 검색 결과</b> ({i}/{len(pages)})\n"
+                 f"기준일 {esc(base_date)} · {now} · {esc(source_label)}\n"
+                 f"조건① {counts[0]}종목 / ② {counts[1]}종목 / ③ {counts[2]}종목\n"
+                 "종목명 앞 빨강 ●=3개, 주황 ●=2개 동시 충족 (조건번호는 충족조건 열 참조)")
+        png=render_grouped_conditions_page(sections,base_date,source_label,i,len(pages),total,nodata)
+        if png is not None and tg_send_photo(png,caption[:1000]):
+            continue
+        print(f"조건 통합표 {i}/{len(pages)} 사진 실패 → 해당 페이지만 글자로 전송")
+        blocks=[]
+        for k,start,total_n,rows in sections:
+            blocks.append(f"<b>조건{k} ({start}위부터 / 전체 {total_n}종목)</b>")
+            for rank,r in enumerate(rows,start):
+                txt, _=metric_of(r,"val",k)
+                hits=hit_summary(r)
+                label=label_plain(tech_label(r)[0])
+                inst=r.get('inst_amt1')
+                today="미확인" if inst is None else f"{float(inst):+,.0f}억"
+                blocks.append(f"{rank}. <b>{esc(r.get('name',''))}</b> · {hits}\n"
+                              f"당일 {today} / 기관 10일 {r.get('inst_amt10',0):+,.0f}억 / "
+                              f"기관 {inst_streak_text(r)} / 조건{k} {txt} / {esc(label)}")
+        send_blocks("⚠ 통합표 이미지 실패 · 문자 대체",blocks,"※ 조건표는 원래 3개 구분이며 이미지 전송 실패로 문자 전환")
+
 # ---------------------------------------------------------------- TOP 40 표 이미지
-FONT_REG = ["/usr/share/fonts/truetype/nanum/NanumGothic.ttf",
-            "/usr/share/fonts/truetype/nanum/NanumBarunGothic.ttf",
-            "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
-            "/usr/share/fonts/truetype/noto/NotoSansCJK-Regular.ttc",
-            "C:/Windows/Fonts/malgun.ttf", "/System/Library/Fonts/AppleSDGothicNeo.ttc"]
-FONT_BOLD = ["/usr/share/fonts/truetype/nanum/NanumGothicBold.ttf",
-             "/usr/share/fonts/truetype/nanum/NanumBarunGothicBold.ttf",
-             "/usr/share/fonts/opentype/noto/NotoSansCJK-Bold.ttc",
-             "/usr/share/fonts/truetype/noto/NotoSansCJK-Bold.ttc",
-             "C:/Windows/Fonts/malgunbd.ttf", "/System/Library/Fonts/AppleSDGothicNeo.ttc"]
+# 모든 텔레그램 표 이미지는 나눔고딕만 사용합니다 (GitHub Actions: fonts-nanum 설치).
+FONT_REG = ["/usr/share/fonts/truetype/nanum/NanumGothic.ttf"]
+FONT_BOLD = ["/usr/share/fonts/truetype/nanum/NanumGothicBold.ttf"]
 
 
 def load_font(size, bold=False):
@@ -2398,30 +2602,37 @@ def top40_today_text(m):
 
 
 def render_top40_image(chunk, start_rank, caps, base_date, source_label, actual=False, cmp_txt=""):
-    """기관/연기금 TOP40 표. 기존 가로표 + 기준일 당일 순매수/업종·테마 2개 열."""
+    """사용자가 최종 선택한 9열 TOP40 가로표 (기관·연기금 공통 레이아웃).
+
+    순서: # / 종목명 / 당일 순매수 / 5일 누적 / 시총 대비 / 연속 수급 /
+          당일 등락률 / 5일 등락률 / 업종·테마
+    1~20위 / 21~40위로 나누는 기존 전송 및 순위 로직은 건드리지 않는다.
+    """
     try:
         from PIL import Image, ImageDraw
     except Exception as exc:
         print("Pillow 불러오기 실패:", exc)
         return None
-    # 기관·연기금 동시 순매수 표의 글꼴 크기·굵기를 공통 적용.
-    f_title, f_sub = load_font(30, True), load_font(19)
-    f_head, f_body, f_bold = load_font(17), load_font(21), load_font(22, True)
-    f_small = load_font(15)
+
+    # GitHub Actions에서 설치하는 나눔고딕을 전 이미지에 공통 사용.
+    f_title, f_sub = load_font(34, True), load_font(20, True)
+    f_head, f_body, f_bold = load_font(21, True), load_font(23, True), load_font(25, True)
+    f_small = load_font(16)
     if not all([f_title, f_sub, f_head, f_body, f_bold, f_small]):
-        print("한글 글꼴을 찾지 못했습니다")
+        print("나눔고딕 글꼴을 찾지 못했습니다 (fonts-nanum 설치 확인)")
         return None
 
-    RED, BLUE, INK, GRAY = (217, 58, 58), (47, 111, 214), (29, 29, 31), (130, 138, 151)
-    BG, LINE, PINK, SOFTPINK = (246, 247, 249), (232, 234, 238), (253, 237, 237), (255, 246, 246)
-    W, ROW, TOP_H, HEAD_H = 1510, 54, 144, 72
+    RED, BLUE, INK, GRAY = (216, 43, 48), (44, 108, 206), (29, 29, 31), (119, 131, 147)
+    BG, LINE = (248, 250, 253), (230, 234, 240)
+    PINK, SOFTPINK = (251, 234, 234), (255, 245, 246)
+    W, ROW, TOP_H, HEAD_H = 1800, 52, 120, 70
     who = CUR_TOP["who"]
     title = f"{who} 순매수 금액 TOP {TOP_N}"
     amt_source = (f"KRX {CUR_TOP['inv']} 실제 순매수 거래대금" if actual
                   else "순매수 수량×종가(추정)")
     notes = [
         f"당일 = 기준일({base_date}) 순매수금액 / {TOP_DAYS}일 누적 = {amt_source} / 시총 대비 = {TOP_DAYS}일 순매수금액 ÷ 시가총액",
-        "업종·테마 = 주요 종목은 관심 테마(수동 분류), 그 밖에는 KRX 업종명 / 조회 실패·미확인 시 미분류",
+        "업종·테마 = 확인된 관심 테마 또는 KRX 업종명 / 조회되지 않는 경우 미분류",
         (("20시 확정 전 잠정 자료, 금액 정정 가능" if NOTES_EXTRA.get("provisional")
           else "KRX 제공 자료 기준")
          + " / ETF·레버리지·스팩·리츠 제외 / 투자 판단과 책임은 본인에게 있습니다"),
@@ -2429,109 +2640,124 @@ def render_top40_image(chunk, start_rank, caps, base_date, source_label, actual=
     if cmp_txt:
         notes.insert(1, cmp_txt)
     tmp = ImageDraw.Draw(Image.new("RGB", (5, 5)))
-    footlines = []
+    foot_lines = []
     for note in notes:
-        footlines.extend(wrap_px(tmp, note, f_small, W - 48))
-    H = TOP_H + HEAD_H + ROW * len(chunk) + 22 + 24 * len(footlines) + 18
+        foot_lines.extend(wrap_px(tmp, note, f_small, W - 48))
+    H = TOP_H + HEAD_H + ROW * len(chunk) + 25 + 24 * len(foot_lines) + 17
     img = Image.new("RGB", (W, H), "white")
     d = ImageDraw.Draw(img)
 
-    def tw(msg, font): return d.textlength(str(msg), font=font)
+    def tw(s, font):
+        return d.textlength(str(s), font=font)
 
-    def put(x, y, msg, font, color=INK, align="left"):
-        msg = str(msg)
-        w = tw(msg, font)
-        x0 = x if align == "left" else (x - w if align == "right" else x - w / 2)
-        d.text((x0, y), msg, font=font, fill=color, anchor="lm")
+    def put(x, cy, s, font, color=INK, align="left"):
+        s = str(s)
+        x0 = x if align == "left" else x - tw(s, font) if align == "right" else x - tw(s, font) / 2
+        d.text((x0, cy), s, font=font, fill=color, anchor="lm")
 
-    def shorten(msg, font, pixels):
-        msg = str(msg)
-        if tw(msg, font) <= pixels: return msg
-        while msg and tw(msg + "…", font) > pixels: msg = msg[:-1]
-        return msg + "…"
+    def shorten(s, font, max_width):
+        s = str(s)
+        if tw(s, font) <= max_width:
+            return s
+        while s and tw(s + "…", font) > max_width:
+            s = s[:-1]
+        return s + "…"
 
     def val_color(v):
         return RED if v > 0 else BLUE if v < 0 else GRAY
 
-    # 헤더
-    d.rounded_rectangle((24, 22, 62, 60), radius=8, fill=(228, 236, 255))
-    put(43, 41, "M", f_bold, BLUE, "center")
-    put(76, 41, title, f_title)
-    rng = f"{start_rank}~{start_rank + len(chunk) - 1}위"
-    put(76 + tw(title, f_title) + 14, 43, f"{rng} · 최근 {TOP_DAYS}거래일 {who} 순매수 상위 종목", f_sub, GRAY)
-    put(24, 85, f"기준일 {base_date}  ·  출처 {source_label}  ·  당일 금액은 기준일 기준", f_small, GRAY)
+    # 원본에 동의한 배치를 기준으로 고정 폭 9열 정렬. 오른쪽 업종·테마가 잘리지 않는다.
+    # 경계: # / 종목명 / 당일 / 5일 / 시총 / 연속 / 당일 등락 / 5일 등락 / 업종
+    edges = (0, 76, 397, 579, 750, 942, 1133, 1290, 1465, W)
+    name_x = edges[1] + 17
+    sector_x = edges[8] + 14
+
+    # 제목·출처. 이미지 위쪽은 기존 Telegram 표와 동일한 3줄 구조.
+    d.rounded_rectangle((22, 8, 72, 58), radius=9, fill=(224, 234, 252))
+    put(47, 33, "M", f_bold, BLUE, "center")
+    put(92, 34, title, f_title)
+    rng = f"{start_rank}~{start_rank + len(chunk)-1}위"
+    put(92 + tw(title, f_title) + 26, 34,
+        f"{rng} · 최근 {TOP_DAYS}거래일 {who} 순매수 상위 종목", f_sub, GRAY)
+    put(22, 76, f"기준일 {base_date} · 출처 {source_label} · 당일 금액은 기준일 기준", f_small, GRAY)
     if FRESH and FRESH.get("lag", 0) > 0:
-        put(24, 111, f"※ 수급 자료 지연: 예상 {FRESH['expected']} / 실제 {FRESH['base']}", f_small, RED)
+        put(22, 104, f"※ 수급 자료 지연: 예상 {FRESH['expected']} / 실제 {FRESH['base']}", f_small, RED)
     elif FRESH:
-        put(24, 111, "최신 자료 (예상 기준일과 일치)", f_small, GRAY)
+        put(22, 104, "최신 자료 (예상 기준일과 일치)", f_small, GRAY)
 
-    # 원본 TOP40의 가로 표 형태 유지. 추가 2열 확보를 위해 전체 폭만 넓힘.
-    X_RANK, X_NAME = 38, 76
-    R_TODAY, R_AMT, R_PCT = 445, 582, 706
-    C_STREAK, R_DAY, R_CHG, X_SECTOR = 804, 983, 1098, 1130
     y0 = TOP_H
-    d.rectangle((0, y0, W, y0 + HEAD_H), fill=BG)
-    d.rectangle((326, y0, 456, y0 + HEAD_H), fill=SOFTPINK)
-    d.rectangle((460, y0, 595, y0 + HEAD_H), fill=PINK)
-    hy = y0 + HEAD_H // 2
+    d.rectangle((0, y0, W, y0 + HEAD_H), fill=(242, 245, 250))
+    d.rectangle((edges[2], y0, edges[3], y0 + HEAD_H), fill=SOFTPINK)
+    d.rectangle((edges[3], y0, edges[4], y0 + HEAD_H), fill=PINK)
+    hy = y0 + HEAD_H / 2
 
-    def h2(x, first, second, align="right", color=GRAY):
-        put(x, hy - 12, first, f_head, color, align)
-        put(x, hy + 12, second, f_head, color, align)
+    def h2(mid, a, b, color=GRAY):
+        put(mid, hy - 13, a, f_head, color, "center")
+        put(mid, hy + 14, b, f_head, color, "center")
 
-    put(X_RANK, hy, "#", f_head, GRAY, "center")
-    put(X_NAME, hy, "종목명", f_head, GRAY)
-    h2(R_TODAY, "당일 순매수", "(억)", color=RED)
-    h2(R_AMT, f"{who} {TOP_DAYS}일", "(억)", color=RED)
-    h2(R_PCT, "시총 대비", "순매수 %")
-    h2(C_STREAK, f"{who} 연속", "순매수", align="center")
-    h2(R_DAY, "당일", "등락률")
-    h2(R_CHG, f"{TOP_DAYS}일", "등락률")
-    put(X_SECTOR, hy, "업종·테마", f_head, GRAY)
+    put((edges[0] + edges[1]) / 2, hy, "#", f_head, GRAY, "center")
+    put(name_x, hy, "종목명", f_head, GRAY)
+    h2((edges[2]+edges[3])/2, "당일 순매수", "(억)", RED)
+    h2((edges[3]+edges[4])/2, f"{who} {TOP_DAYS}일", "(억)", RED)
+    h2((edges[4]+edges[5])/2, "시총 대비", "순매수 %")
+    h2((edges[5]+edges[6])/2, f"{who} 연속", "순매수")
+    h2((edges[6]+edges[7])/2, "당일", "등락률")
+    h2((edges[7]+edges[8])/2, f"{TOP_DAYS}일", "등락률")
+    put(sector_x, hy, "업종·테마", f_head, GRAY)
 
     for i, (code, name, m) in enumerate(chunk):
-        top, cy = y0 + HEAD_H + i*ROW, y0 + HEAD_H + i*ROW + ROW//2
+        top = y0 + HEAD_H + i * ROW
+        cy = top + ROW / 2
         if i % 2:
-            d.rectangle((0, top, W, top+ROW), fill=(250, 251, 253))
-        d.rectangle((326, top, 456, top+ROW), fill=SOFTPINK)
-        d.rectangle((460, top, 595, top+ROW), fill=PINK)
-        d.line((0, top+ROW, W, top+ROW), fill=LINE, width=1)
-        put(X_RANK, cy, start_rank + i, f_body, GRAY, "center")
-        put(X_NAME, cy, shorten(name, f_bold, 243), f_bold, INK)
-        td = m.get("today_amt")
-        if td is None or not np.isfinite(td):
-            put(R_TODAY, cy, "–", f_body, GRAY, "right")
+            d.rectangle((0, top, W, top + ROW), fill=BG)
+        d.rectangle((edges[2], top, edges[3], top + ROW), fill=SOFTPINK)
+        d.rectangle((edges[3], top, edges[4], top + ROW), fill=PINK)
+        d.line((0, top + ROW, W, top + ROW), fill=LINE, width=1)
+        put((edges[0]+edges[1])/2, cy, start_rank+i, f_body, GRAY, "center")
+        put(name_x, cy, shorten(name, f_bold, edges[2]-name_x-12), f_bold, INK)
+
+        # 당일 값이 없는 경우엔 0으로 오인하지 않게 '–'로 표시한다.
+        today = m.get("today_amt")
+        if today is None or not np.isfinite(today):
+            put(edges[3]-17, cy, "–", f_body, GRAY, "right")
         else:
-            put(R_TODAY, cy, f"{td:+,.0f}", f_bold, val_color(td), "right")
-        put(R_AMT, cy, f"{m['amt']:+,.0f}", f_bold, val_color(m['amt']), "right")
+            put(edges[3]-17, cy, f"{today:+,.0f}", f_bold, val_color(today), "right")
+        put(edges[4]-17, cy, f"{m['amt']:+,.0f}", f_bold, val_color(m["amt"]), "right")
+
         cap = caps.get(code)
         if cap:
-            pct = m['amt'] / cap * 100
+            pct = m["amt"]/cap*100
             if pct >= 1.0:
-                draw_pill(d, f"{pct:.2f}%", f_bold, R_PCT, cy, (255,255,255), RED, "right", padx=8)
+                # pill remains inside the designated market-cap column.
+                draw_pill(d, f"{pct:.2f}%", f_bold, (edges[4]+edges[5])/2, cy,
+                          (255, 255, 255), RED, "center", padx=9, pady=4)
             else:
-                put(R_PCT, cy, f"{pct:.2f}%", f_bold, INK, "right")
+                put((edges[4]+edges[5])/2, cy, f"{pct:.2f}%", f_bold, INK, "center")
         else:
-            put(R_PCT, cy, "–", f_body, GRAY, "right")
-        n, sg = m["streak"], m["sign"]
-        plus = "+" if n >= m["all_days"] else ""
-        if sg and n:
-            stxt = f"{n}{plus}일 {'매수' if sg > 0 else '매도'}"
-            fg, pale = ((177, 24, 24), (255,223,223)) if sg > 0 else (BLUE, (221,233,255))
-            draw_pill(d, stxt, f_bold, C_STREAK, cy, fg, pale, "center", padx=8)
-        else:
-            put(C_STREAK, cy, "보합", f_body, GRAY, "center")
-        put(R_DAY, cy, f"{m['day']:+.1f}%", f_bold, val_color(m['day']), "right")
-        put(R_CHG, cy, f"{m['chg5']:+.1f}%", f_bold, val_color(m['chg5']), "right")
-        put(X_SECTOR, cy, shorten(top40_sector_theme(code), f_bold, W-X_SECTOR-25), f_bold, GRAY)
+            put((edges[4]+edges[5])/2, cy, "–", f_body, GRAY, "center")
 
-    foot_y = y0 + HEAD_H + ROW * len(chunk) + 23
-    for i, line in enumerate(footlines):
-        put(24, foot_y + 24*i, line, f_small, GRAY)
+        n, sg = m["streak"], m["sign"]
+        if sg and n:
+            plus = "+" if n >= m["all_days"] else ""
+            stxt = f"{n}{plus}일 {'매수' if sg > 0 else '매도'}"
+            fg, pale = ((177, 24, 24), (255, 223, 223)) if sg > 0 else (BLUE, (221, 233, 255))
+            draw_pill(d, stxt, f_bold, (edges[5]+edges[6])/2, cy,
+                      fg, pale, "center", padx=9, pady=5)
+        else:
+            put((edges[5]+edges[6])/2, cy, "보합", f_body, GRAY, "center")
+
+        put((edges[6]+edges[7])/2, cy, f"{m['day']:+.1f}%", f_bold, val_color(m["day"]), "center")
+        put((edges[7]+edges[8])/2, cy, f"{m['chg5']:+.1f}%", f_bold, val_color(m["chg5"]), "center")
+        put(sector_x, cy, shorten(top40_sector_theme(code), f_bold, W-sector_x-25), f_bold, GRAY)
+
+    foot_y = y0 + HEAD_H + ROW*len(chunk) + 22
+    for i, line in enumerate(foot_lines):
+        put(22, foot_y + 24*i, line, f_small, GRAY)
+
     import io
-    b = io.BytesIO()
-    img.save(b, format="PNG", optimize=True)
-    return b.getvalue()
+    buf = io.BytesIO()
+    img.save(buf, format="PNG", optimize=True)
+    return buf.getvalue()
 
 
 def tg_send_photo(png, caption):
