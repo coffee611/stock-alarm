@@ -57,9 +57,9 @@ PULLBACK_MA_GAP = 3.0         # 종가가 20일선 또는 60일선 대비 ±3% �
 PULLBACK_REBOUND_DAYS = 3     # 반등 시도: 전일 상승 + 직전 3일 최고 종가 돌파
 PULLBACK_METHOD = "rise40_peak20_drop3to10_ma20or60_v2"
 
-BASIS_MODE = "institution_10d_value30_cond1min1_spike4_v4"  # 변경된 검색식과 이전 성과기록 분리
+BASIS_MODE = "institution_10d_value30_cond1min1_spike4_instfilter10_v5"  # 기관 기본 필터 10일; 과거 20일 필터 성과와 분리
 MIN_AVG_VALUE_EOK = 30  # 유동성: 최근 10일 전체 거래대금 일평균 30억원 이상
-USE_INSTITUTION = True  # True: 기관 20일 누적 순매수금액이 양수인 종목만
+USE_INSTITUTION = True  # True: 기관 최근 10거래일 누적 순매수금액이 양수인 종목만
 PER_MARKET_COUNT = 400  # 코스피/코스닥 각각 시가총액 상위 몇 종목을 검사할지 (우선주는 이 외에 추가)
 MAX_PER_CONDITION = None  # 조건별 종목 수 제한 없음: 모바일 이미지는 8종목씩 분할 전송
 REQUEST_GAP = 0.3       # 요청 간격(초) - 너무 빠르면 차단될 수 있음
@@ -829,14 +829,14 @@ def analyze_rows(code, name, d21):
     inst_amt = (d20["inst"] * d20["close"]).sum() / 1e8  # 억원(추정: 순매수 수량 x 종가)
     inst_amt_est, inst_act = inst_amt, False
     inst_amt, inst_act = float(d20["inst_val"].sum()) / 1e8, True  # 억원(KRX 실제 기관 순매수 거래대금)
-    # 조건①②③ 결과표의 표시·정렬 전용: 최근 10일 KRX 기관 실제 순매수대금.
-    # 20일 기관합계 양수 필터와 기존 히스토리 inst_amt(20일)는 그대로 유지.
+    # 조건①②③ 결과표의 표시·정렬 및 기관 기본 필터: 최근 10일 KRX 실제 순매수금액.
+    # 성과 이력의 기존 inst_amt(20일) 계산은 비교를 위해 변경하지 않는다.
     inst_amt10 = float(d10["inst_val"].sum()) / 1e8
     inst_qty10 = float(d10["inst"].sum())
     if USE_INSTITUTION:
-        if d20["inst"].isna().any():
+        if d10["inst"].isna().any():
             return None, "nodata", last_date
-        if (inst_amt if inst_act else inst_sum) <= 0:
+        if inst_amt10 <= 0:
             return None, "ok", last_date
 
     # 기관 순매수금액 급증일의 주가 상승/하락 방향
@@ -1135,12 +1135,13 @@ def signal_group_of(result):
 
 def record_history(df, results):
     """오늘 알림 종목을 기록 (같은 기준일+종목은 한 번만)"""
-    seen = set(zip(df["base_date"], df["code"]))
+    # 검색 기준이 변경된 경우 동일 날짜·종목이라도 새 기준으로 별도 기록한다.
+    seen = set(zip(df["base_date"], df["code"], df["basis"]))
     rows = []
     for r in results:
-        key = (r["date"], r["code"])
+        key = (r["date"], r["code"], BASIS_MODE)
         if key in seen:
-            # 수동 재실행 시 과거 '눌림목' 판정만 갱신. 기존 수익률·검색 이력은 유지.
+            # 동일 검색 기준의 수동 재실행 시 '눌림목' 판정만 갱신. 기존 수익률·검색 이력은 유지.
             matches = df.index[(df["base_date"] == r["date"]) & (df["code"] == r["code"])
                                & (df["basis"] == BASIS_MODE)]
             for idx in matches:
@@ -1787,7 +1788,7 @@ def send_condition_messages(results, total, nodata, base_date, source_label=""):
                 footer.append("※ " + NOTES_EXTRA["provisional"])
             footer.append(f"※ 조건 ①②③은 KRX 기관 순매수금액 기준, "
                           f"유동성은 전체 최근 10일 평균 거래대금 {MIN_AVG_VALUE_EOK:g}억 이상 / "
-                          f"기관 20일 누적 순매수 양수 / ETF·레버리지·스팩·리츠 제외\n"
+                          f"기관 10일 누적 순매수 양수 / ETF·레버리지·스팩·리츠 제외\n"
                           f"※ 거래대금: {value_src_text()}\n"
                           "※ 투자 판단과 책임은 본인에게 있습니다.")
         if COND_FORMAT in ("image", "both") and shown:
@@ -1863,7 +1864,7 @@ def render_condition_image(k, chunk, start_rank, n_items, n_hidden, total, nodat
                  else "기관 10일 = 기관 일별 순매수 수량×종가의 최근 10일 합계(추정)")
     notes = [f"빨강 알약 = KRX 기관 순매수금액 조건 충족 / 유동성 기준: 전체 10일 일평균 거래대금 {MIN_AVG_VALUE_EOK:g}억 이상 / "
              "박스 위치 0%=하단, 100%=상단",
-             amt10_txt + ", 기관 기본 필터=20일 순매수 양수 / 기관 연속 = 최근일부터 연속 순매수(빨강)·순매도(파랑) 일수 / ETF·레버리지·스팩·리츠 제외 / "
+             amt10_txt + ", 기관 기본 필터=10일 순매수 양수 / 기관 연속 = 최근일부터 연속 순매수(빨강)·순매도(파랑) 일수 / ETF·레버리지·스팩·리츠 제외 / "
              "매수 추천이 아니며 투자 판단과 책임은 본인에게 있습니다"]
     if NOTES_EXTRA["provisional"]:
         notes.insert(1, NOTES_EXTRA["provisional"])
@@ -2084,7 +2085,7 @@ def render_condition_mobile_image(k, chunk, start_rank, n_items, n_hidden,
     foot = ["왼쪽 띠: 빨강=3조건 · 주황=2조건 · 파랑=1조건 / 노랑 배경=눌림목",
             f"10일 기관 금액: {'KRX 실제 순매수금액 합계' if actual else '순매수수량×종가 추정'}",
             f"기본 필터: 박스 20일 ≤20% · 전체 거래대금 10일 평균 ≥{MIN_AVG_VALUE_EOK:g}억",
-            "기관 20일 순매수 합계 양수 · 기관 조건 ①②③ 중 1개 이상 통과"]
+            "기관 10일 순매수 합계 양수 · 기관 조건 ①②③ 중 1개 이상 통과"]
     if k == 1:
         foot.append(f"조건1은 전반 5일 평균 기관 순매수 ≥{COND1_FIRST_MIN_EOK:g}억일 때만 판정")
     if NOTES_EXTRA.get("provisional"):
@@ -3635,7 +3636,7 @@ def run_probe():
 
 
 # ---------------------------------------------------------------- 실행
-# 저녁 main은 GitHub Actions 예약 시각(17:30)에 KRX 조회·계산을 시작하며,
+# 저녁 main은 GitHub Actions 예약 시각(17:00)에 KRX 조회·계산을 시작하며,
 # 모든 계산이 완료되면 시각 대기 없이 즉시 텔레그램 결과를 전송한다.
 # 장중 intraday는 기존 11:30 실행을 유지한다.
 
@@ -3762,7 +3763,7 @@ def main():
     # 기관 순매수금액은 KRX 실제 체결금액이 필수이므로 네이버 대체 검색은 금지.
     # MODE=intraday와 MODE=probe는 위에서 별도로 처리하므로 기존 방식 유지.
     order = ["krx"]
-    print("검색 기준: 조건①②③ KRX 기관 일별 순매수금액 / 유동성 최근 10일 전체 거래대금 평균 30억")
+    print("검색 기준: 조건①②③ KRX 기관 일별 순매수금액 / 기관 10일 누적 순매수 양수 / 유동성 최근 10일 전체 거래대금 평균 30억")
     # KRX 자료 확인을 위해 추가로 대기하지 않고 현재 시점의 자료를 바로 수집한다.
     out, label = None, ""
     for i, src in enumerate(order):
