@@ -832,6 +832,10 @@ def analyze_rows(code, name, d21):
     # 조건①②③ 결과표의 표시·정렬 및 기관 기본 필터: 최근 10일 KRX 실제 순매수금액.
     # 성과 이력의 기존 inst_amt(20일) 계산은 비교를 위해 변경하지 않는다.
     inst_amt10 = float(d10["inst_val"].sum()) / 1e8
+    # 참고 지표(검색 조건에 미사용): 최근 10일 기관 순매수금액 ÷ 최근 10일 전체 거래대금 × 100.
+    # 양수/음수 순매수를 합산한 순매수 비율이며, 기관의 총매수 비중과는 다르다.
+    inst_concentration_pct = (float(d10["inst_val"].sum())
+                              / float(d10["val"].sum()) * 100.0)
     inst_qty10 = float(d10["inst"].sum())
     if USE_INSTITUTION:
         if d10["inst"].isna().any():
@@ -882,6 +886,7 @@ def analyze_rows(code, name, d21):
         "inst_amt": 0 if pd.isna(inst_amt) else inst_amt,
         "inst_qty10": 0 if pd.isna(inst_qty10) else inst_qty10,
         "inst_amt10": 0 if pd.isna(inst_amt10) else inst_amt10,
+        "inst_concentration_pct": inst_concentration_pct,
         "inst_amt1": float(d10["inst_val"].iloc[-1]) / 1e8,  # 기준일 당일 실제 KRX 순매수 거래대금(억)
         "inst_amt_est": 0 if pd.isna(inst_amt_est) else inst_amt_est, "inst_amt_act": inst_act,
         "inst_sign": i_sign, "inst_streak": i_n, "inst_days": i_days,
@@ -2338,7 +2343,8 @@ def send_condition_images(k, shown, n_items, total, nodata, base_date, source_la
 
 # ---------------------------------------------------------------- 조건 ①·②·③ 통합 가로표
 # 이미지 한 장에 3개 조건 섹션을 순서대로 표시하고 종목이 많으면 다음 이미지로 분할한다.
-# 표 열은 기존 압축 표형과 동일(종목/현재가/당일 기관/10일 기관/기관 연속/조건값/충족조건/기술 판단).
+# 통합표에 참고 지표 '기관 순매수 집중도(10일, %)'를 추가.
+# 주의: 집중도는 결과 표시만 하며 조건①②③ 및 기본 필터에 사용하지 않는다.
 GROUP_ROWS_PER_IMAGE = 15
 
 
@@ -2394,7 +2400,7 @@ def render_grouped_conditions_page(sections, base_date, source_label, page_no, p
     if not all((ft, fs, fh, fb, fnote)):
         print("나눔고딕 폰트 없음: 폰트 설치 후 다시 시도하세요 (fonts-nanum)")
         return None
-    W, LEFT, TOP, BAND, HEADER, ROW = 1790, 24, 142, 64, 62, 66
+    W, LEFT, TOP, BAND, HEADER, ROW = 1950, 24, 142, 64, 62, 66
     NAVY, INK, GRAY, RED, BLUE = (22, 43, 69), (37, 46, 60), (107, 117, 129), (194, 39, 48), (35, 101, 186)
     PALETTE={1:((222,236,255),(30,106,199)),
              2:((232,223,253),(112,70,178)),
@@ -2403,6 +2409,8 @@ def render_grouped_conditions_page(sections, base_date, source_label, page_no, p
     # Calculate exact height based on section count for variable group/page sizes.
     sect_h = sum(BAND+HEADER+(max(len(chunk),1))*ROW for _,_,_,chunk in sections)
     foot = ["종목명 앞 빨강 점=3조건 동시충족 / 주황 점=2조건 동시충족 (충족조건 열에서 번호 확인)",
+            "기관 순매수 집중도(%) = 최근 10일 기관 순매수금액 합계 ÷ 같은 기간 전체 거래대금 합계 × 100 (참고용·선정 조건 아님)",
+            "※ 기관 순매수 집중도는 기관의 총매수 비중이 아닌 '순매수' 비율입니다 · 전체 거래대금 대체 산정 시 집중도도 추정치일 수 있습니다",
             "각 조건의 종목은 기관 10일 누적 순매수 큰 순 · 당일 수급은 해당 기준일 자료",
             "기술적 판단은 보조지표이며 실제 상승 가능성을 보장하지 않습니다"]
     if NOTES_EXTRA.get("provisional"):
@@ -2441,10 +2449,11 @@ def render_grouped_conditions_page(sections, base_date, source_label, page_no, p
     put(40,51,"Stock Alarm | 조건 ①·②·③ 검색 결과",ft,"white")
     put(W-40,51,f"{base_date}  |  {page_no}/{page_total}장",fs,(225,237,255),"right")
     put(26,117,f"전체 검사 {total}종목 · 조건별 동시충족 표시 · 기관 10일 누적 기준 정렬",fs,GRAY)
-    # Column edges: rank/name/price/daily/ten/streak/metric/hits/judgment
-    edges=(20,83,412,550,702,866,1015,1171,1364,W-20)
-    centers=[(edges[i]+edges[i+1])/2 for i in range(9)]
-    head=("#","종목명","현재가(원)","당일 기관(억)","기관 10일(억)","기관 연속","조건값","충족조건","기술적 판단")
+    # rank/name/price/daily/inst10/concentration/streak/metric/hits/judgment
+    edges=(20,83,412,550,702,866,1040,1190,1345,1535,W-20)
+    centers=[(edges[i]+edges[i+1])/2 for i in range(10)]
+    head=("#","종목명","현재가(원)","당일 기관(억)","기관 10일(억)",
+          "기관 집중도(%)","기관 연속","조건값","충족조건","기술적 판단")
     y=TOP
     for k, start_rank, n_items, chunk in sections:
         pale,strong=PALETTE[k]
@@ -2461,8 +2470,12 @@ def render_grouped_conditions_page(sections, base_date, source_label, page_no, p
         y+=BAND
         d.rectangle((LEFT,y,W-LEFT,y+HEADER),fill=(241,245,250))
         for ix,s0 in enumerate(head):
-            x = edges[ix]+12 if ix in (1,8) else centers[ix]
-            put(x,y+HEADER/2,s0,fh,GRAY,"left" if ix in (1,8) else "center")
+            if ix == 5:
+                put(centers[ix],y+20,"기관 순매수",fh,GRAY,"center")
+                put(centers[ix],y+44,"집중도(%)",fh,GRAY,"center")
+                continue
+            x = edges[ix]+12 if ix in (1,9) else centers[ix]
+            put(x,y+HEADER/2,s0,fh,GRAY,"left" if ix in (1,9) else "center")
         y+=HEADER
         if not chunk:
             put(W/2,y+ROW/2,"해당 종목이 없습니다",fs,GRAY,"center")
@@ -2487,21 +2500,31 @@ def render_grouped_conditions_page(sections, base_date, source_label, page_no, p
             put(edges[3]-12,cy,f"{int(r.get('close',0)):,}",fb,INK,"right")
             amount(edges[4]-12,cy,r.get("inst_amt1"))
             amount(edges[5]-12,cy,r.get("inst_amt10"))
+            # 10일 기관 순매수 집중도는 참고 지표이며 판정에 반영하지 않음.
+            concentration = r.get("inst_concentration_pct")
+            if concentration is not None and np.isfinite(concentration):
+                c_txt = f"{concentration:,.1f}%"
+                c_fg = (15, 122, 114) if concentration > 0 else BLUE if concentration < 0 else GRAY
+                c_bg = (229, 247, 242) if concentration > 0 else (238, 244, 255)
+                d.rounded_rectangle((edges[5]+10,cy-19,edges[6]-10,cy+19),radius=9,fill=c_bg)
+                put(centers[5],cy,shrink(c_txt,fb,edges[6]-edges[5]-26),fb,c_fg,"center")
+            else:
+                put(centers[5],cy,"–",fb,GRAY,"center")
             st=inst_streak_text(r)
             st_color=RED if r.get("inst_sign",0)>0 else BLUE if r.get("inst_sign",0)<0 else GRAY
-            put(centers[5],cy,shrink(st,fb,edges[6]-edges[5]-14),fb,st_color,"center")
+            put(centers[6],cy,shrink(st,fb,edges[7]-edges[6]-14),fb,st_color,"center")
             valstr=metric_of(r,"val",k)[0]
             # 조건값은 한눈에 보이도록 테두리 박스로 강조
-            metric_l = edges[6] + 12
-            metric_r = edges[7] - 12
+            metric_l = edges[7] + 12
+            metric_r = edges[8] - 12
             d.rounded_rectangle((metric_l, cy-19, metric_r, cy+19), radius=11, outline=strong, width=2, fill=(255,255,255))
             put((metric_l+metric_r)/2,cy,shrink(valstr,fb,metric_r-metric_l-18),fb,RED,"center")
             marks=hit_marks(r)
             col=(TECH_RED if len(hits)==3 else (210,116,30) if len(hits)==2 else GRAY)
-            put(centers[7],cy,marks,fb,col,"center")
+            put(centers[8],cy,marks,fb,col,"center")
             label, labelcolor=tech_label(r)
             label=label_plain(label)
-            put(edges[8]+12,cy,shrink(label,fb,edges[9]-edges[8]-20),fb,labelcolor)
+            put(edges[9]+12,cy,shrink(label,fb,edges[10]-edges[9]-20),fb,labelcolor)
             y+=ROW
     # footer
     y+=23
@@ -2537,8 +2560,12 @@ def send_grouped_condition_messages(results,total,nodata,base_date,source_label=
                 label=label_plain(tech_label(r)[0])
                 inst=r.get('inst_amt1')
                 today="미확인" if inst is None else f"{float(inst):+,.0f}억"
+                concentration = r.get("inst_concentration_pct")
+                concentrated = (f"{concentration:.1f}%" if concentration is not None
+                                and np.isfinite(concentration) else "미확인")
                 blocks.append(f"{rank}. <b>{esc(r.get('name',''))}</b> · {hits}\n"
                               f"당일 {today} / 기관 10일 {r.get('inst_amt10',0):+,.0f}억 / "
+                              f"10일 기관 순매수 집중도 {concentrated} / "
                               f"기관 {inst_streak_text(r)} / 조건{k} {txt} / {esc(label)}")
         send_blocks("⚠ 통합표 이미지 실패 · 문자 대체",blocks,"※ 조건표는 원래 3개 구분이며 이미지 전송 실패로 문자 전환")
 
