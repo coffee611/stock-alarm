@@ -6,8 +6,8 @@
   - 종목 목록 : 시장별 시가총액 상위 400 + 전체 우선주 추가 (ETF/ETN/레버리지/인버스/스팩/리츠 제외)
   - 종가/거래량/전체 거래대금/기관 순매수량/기관 순매수 거래대금
   - 저녁 조건①②③은 KRX 실제 기관 순매수 거래대금, 유동성 필터는 전체 거래대금으로 판정
-알림 : 조건 1, 2, 3 각각 별도의 텔레그램 표 이미지 (기관 순매수 큰 순, 실패 시 글자 메시지로 대체)
-저녁 : 한국시간 17:00 GitHub 실행 → KRX 조회 → 검색 완료 즉시 전송 (대기 없음)
+알림 : 조건 ①·②·③ 표 블록별로 묶어서 텔레그램 이미지 전송 (기관 순매수 큰 순, 실패 시 글자 메시지로 대체)
+저녁 : 한국시간 17:07 GitHub 예약 실행 → KRX 조회 → 검색 완료 즉시 전송 (대기 없음)
 추가 정보 : 박스 안 위치 / 급증일 가격 방향 / 60일선 방향 / 눌림목 후보·반등 시도
 성과 기록 : history/alerts.csv 에 알림 종목을 저장하고 5·10·20일 뒤 수익률을 자동 계산
 자료 신선도 : 매 실행마다 기준일/지연 여부를 history/freshness.csv 에 기록하고, 하루 이상 늦으면 알림에 경고 표시
@@ -132,7 +132,7 @@ SEND_PF = True          # 연기금 순매수 TOP 40 + 기관·연기금 겹침 
 OVERLAP_RANK = 20       # 겹침 종목: 기관 TOP N 과 연기금 TOP N 에 모두 든 종목
 TOP_FORMAT = "image"    # TOP 40 표시 방식: image(표 이미지) / text(글자) / both  (이미지가 실패하면 자동으로 글자로 대체)
 COND_FORMAT = "image"   # 조건 1·2·3 표시 방식: image(표 이미지) / text(글자) / both  (이미지가 실패하면 자동으로 글자로 대체)
-COND_IMAGE_STYLE = "grouped"  # grouped: 조건 ①②③을 하나의 표 이미지에 묶어 전송(전체 종목 분할, 중복 조건 표시)
+COND_IMAGE_STYLE = "grouped"  # grouped: 조건 ①②③ 완결 블록을 한 장에 들어가는 만큼만 묶어 전송
 MOBILE_ROWS_PER_IMAGE = 8     # 모바일 사진 1장당 종목 수 (8개 = 글씨 크기 및 가로 겹침 개선)
 CODE_RE = re.compile(r"^[0-9A-Z]{6}$")
 BASIS_ON = {"vol": False, "val": True}  # 기존 표 구조의 val 칸을 기관 순매수금액 지표로 재사용
@@ -2342,51 +2342,60 @@ def send_condition_images(k, shown, n_items, total, nodata, base_date, source_la
 
 
 # ---------------------------------------------------------------- 조건 ①·②·③ 통합 가로표
-# 이미지 한 장에 3개 조건 섹션을 순서대로 표시하고 종목이 많으면 다음 이미지로 분할한다.
+# 조건별 표를 완결된 블록으로 유지하며 한 이미지에 들어가는 조건만 순서대로 묶는다.
 # 통합표에 참고 지표 '기관 순매수 집중도(10일, %)'를 추가.
 # 주의: 집중도는 결과 표시만 하며 조건①②③ 및 기본 필터에 사용하지 않는다.
 GROUP_ROWS_PER_IMAGE = 15
 
 
 def grouped_condition_pages(results, limit=GROUP_ROWS_PER_IMAGE):
-    """3조건을 되도록 매 사진에 함께 배치. 조건별 순위·전체 종목·중복 표시를 보존.
+    """조건 ①→②→③의 *완결된 표 블록*을 가능한 한 같은 이미지에 묶는다.
 
-    각 조건의 남은 종목에 한 행씩 차례로 배정하므로 3조건 모두 있다면
-    첫 장에는 조건마다 약 5종목씩 들어갑니다. 조건별로 10일 순매수 내림차순.
+    - 조건 하나가 남은 행수에 들어가면 그 조건의 전 종목을 한 번에 배치한다.
+    - 남은 행수에 들어가지 않으면 새 이미지에서 그 조건을 시작한다.
+    - 단일 조건 자체가 limit행을 초과하는 경우에만 같은 조건을 분할하고,
+      그 조건이 끝나기 전후로 다른 조건은 섞지 않는다.
+    - 동일 종목의 조건별 중복 등재, 조건별 순위 및 10일 기관 순매수 내림차순 유지.
+    - 조건에 해당 종목이 없을 때도 '해당 0종목' 섹션을 표시한다.
+
+    예: 조건① 4종목, ② 8종목, ③ 9종목이고 limit=15라면
+        1장=[① 전체 4 + ② 전체 8], 2장=[③ 전체 9].
     """
     if limit < 1:
         raise ValueError("페이지당 종목 수는 1 이상이어야 합니다")
     data = {k: sorted((r for r in results if k in r.get("hits", [])),
                       key=lambda r: r.get("inst_amt10", 0), reverse=True)
             for k in (1, 2, 3)}
-    cursors = {k: 0 for k in (1, 2, 3)}
     pages = []
-    while any(cursors[k] < len(data[k]) for k in (1, 2, 3)):
-        selected = {k: [] for k in (1, 2, 3)}
-        used = 0
-        # 한 장에 최대 limit개의 종목을 조건별로 번갈아 넣는다.
-        while used < limit:
-            filled = False
-            for k in (1, 2, 3):
-                if used >= limit:
-                    break
-                if cursors[k] < len(data[k]):
-                    selected[k].append(data[k][cursors[k]])
-                    cursors[k] += 1
-                    used += 1
-                    filled = True
-            if not filled:
-                break
-        page=[]
-        for k in (1,2,3):
-            chunk=selected[k]
-            if chunk:
-                start=cursors[k]-len(chunk)+1
-                page.append((k,start,len(data[k]),chunk))
-            elif not pages:  # 첫 사진에 빈 조건도 표시
-                page.append((k,0,0,[]))
-        pages.append(page)
-    return pages or [[(1,0,0,[]),(2,0,0,[]),(3,0,0,[])]]
+    current = []
+    used = 0
+
+    def flush_page():
+        nonlocal current, used
+        if current:
+            pages.append(current)
+            current = []
+            used = 0
+
+    for k in (1, 2, 3):
+        items = data[k]
+        size = len(items)
+        cost = max(1, size)  # 해당 0종목일 때도 렌더러가 안내 한 행을 사용
+        if cost <= limit:
+            if current and used + cost > limit:
+                flush_page()
+            current.append((k, 1 if items else 0, size, items))
+            used += cost
+        else:
+            # 한 조건이 페이지 한계를 넘는 경우에만 해당 조건의 내부를 분할한다.
+            # 앞의 다른 조건 섹션과 혼합하지 않아 구분과 연속 순위가 명확하다.
+            flush_page()
+            for offset in range(0, size, limit):
+                chunk = items[offset:offset + limit]
+                pages.append([(k, offset + 1, size, chunk)])
+
+    flush_page()
+    return pages
 
 
 def render_grouped_conditions_page(sections, base_date, source_label, page_no, page_total, total, nodata):
