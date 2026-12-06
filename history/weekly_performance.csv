@@ -1,0 +1,10 @@
+﻿report_date,basis,pullback_method,group,horizon,unique_signals,repeats_excluded,sample_n,avg_return_pct,win_rate_pct,lookback_days,cooldown_sessions
+2026-12-04,institution_10d_value30_cond1min1_spike4_instfilter10_v5,rise40_peak20_drop3to10_ma20or60_v2,A,5,18,0,0,,,180,20
+2026-12-04,institution_10d_value30_cond1min1_spike4_instfilter10_v5,rise40_peak20_drop3to10_ma20or60_v2,A,10,18,0,0,,,180,20
+2026-12-04,institution_10d_value30_cond1min1_spike4_instfilter10_v5,rise40_peak20_drop3to10_ma20or60_v2,A,20,18,0,0,,,180,20
+2026-12-04,institution_10d_value30_cond1min1_spike4_instfilter10_v5,rise40_peak20_drop3to10_ma20or60_v2,B,5,0,0,0,,,180,20
+2026-12-04,institution_10d_value30_cond1min1_spike4_instfilter10_v5,rise40_peak20_drop3to10_ma20or60_v2,B,10,0,0,0,,,180,20
+2026-12-04,institution_10d_value30_cond1min1_spike4_instfilter10_v5,rise40_peak20_drop3to10_ma20or60_v2,B,20,0,0,0,,,180,20
+2026-12-04,institution_10d_value30_cond1min1_spike4_instfilter10_v5,rise40_peak20_drop3to10_ma20or60_v2,C,5,0,0,0,,,180,20
+2026-12-04,institution_10d_value30_cond1min1_spike4_instfilter10_v5,rise40_peak20_drop3to10_ma20or60_v2,C,10,0,0,0,,,180,20
+2026-12-04,institution_10d_value30_cond1min1_spike4_instfilter10_v5,rise40_peak20_drop3to10_ma20or60_v2,C,20,0,0,0,,,180,20
