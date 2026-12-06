@@ -75,6 +75,24 @@ TECH_GUIDE_PATH = "history/weekly_tech_label_guide.csv"  # 주간 기술 라벨 
 HISTORY_PATH = "history/alerts.csv"  # 성과 기록 파일
 EVENING_SNAPSHOT_PATH = "history/latest_evening.csv"  # 마지막 정상 저녁 검색 전종목 스냅샷(장중 전용)
 MIN_SAMPLE = 5          # 기존 장문 성과통계용 최소 표본 수
+
+# ═══════ 실험용 매매 신호 + 성과 + 모의매매 (실제 주문 API 사용 안 함) ═══════
+SIM_VERSION = "sim_v1_nextopen_20261206"
+SIGNAL_EVENT_PATH = "history/signal_events.csv"
+SIGNAL_OUTCOME_PATH = "history/signal_outcomes.csv"
+PAPER_TRADE_PATH = "history/paper_trades.csv"
+SIGNAL_SUMMARY_PATH = "history/signal_summary.csv"
+# 검증되지 않은 탐색 규칙: 2조건 이상 + 상승 60일선, 또는 명시적 눌림목 반등
+SIGNAL_ENTRY_MIN_HITS = 2
+SIGNAL_ENTRY_MAX_BOX_POS = 85.0   # 상단 과열 가능성 실험용 제외
+PAPER_STOP_PCT = 7.0              # 모의 손절: -7%
+PAPER_TAKE_PCT = 12.0             # 모의 익절: +12%
+PAPER_WATCH_PCT = 5.0            # 모의 보유 중 평가손익 -5% 아래면 경계
+PAPER_MAX_HOLD_SESSIONS = 10      # 최대 보유 10거래일
+PAPER_NOTIONAL_KRW = 1_000_000   # 거래마다 독립 가상 원금, 실제 계좌 잔고 아님
+PAPER_ROUNDTRIP_COST_PCT = 0.30  # 수수료/세금 실측 아닌 임의 총 비용 가정
+PAPER_MAX_CODES_PER_RUN = 120     # API 과호출 방지, 미처리 건은 다음 실행에 처리
+SIM_HORIZONS = (1, 3, 5, 10, 20)
 # =====================================================================
 
 TG_TOKEN = os.environ.get("TG_TOKEN", "")
@@ -3783,6 +3801,412 @@ def run_probe():
     send_plain("\n".join(lines))
 
 
+# ---------------------------------------------------------------- 모의매매 실험: 실제 주문을 생성하지 않습니다.
+SIM_EVENT_COLS = ["event_id", "base_date", "code", "name", "basis", "sim_version", "signal_type",
+                  "conds", "n_conds", "signal_close", "inst_amt10_eok", "concentration_pct",
+                  "ma_label", "box_pos", "pullback_stage", "reason", "alert_sent"]
+SIM_OUTCOME_COLS = (["event_id", "base_date", "code", "signal_type", "sim_version",
+                     "entry_date", "entry_open", "status"] +
+                    [f"ret{n}_pct" for n in SIM_HORIZONS] +
+                    [f"mfe{n}_pct" for n in SIM_HORIZONS] +
+                    [f"mae{n}_pct" for n in SIM_HORIZONS])
+SIM_PAPER_COLS = ["event_id", "base_date", "code", "name", "sim_version", "status",
+                  "entry_date", "entry_price", "shares", "notional_krw", "exit_date", "exit_price",
+                  "exit_reason", "gross_pct", "net_pct", "max_favorable_pct", "max_adverse_pct",
+                  "latest_close", "last_price_date", "unrealized_pct", "risk_notice_date", "exit_notice_sent", "skip_reason"]
+SIM_SUMMARY_COLS = ["asof", "sim_version", "signal_type", "segment_type", "segment", "n_signals",
+                    "n_ret1", "avg_ret1_pct", "n_ret3", "avg_ret3_pct",
+                    "n_ret5", "avg_ret5_pct", "win5_pct", "avg_mfe5_pct", "avg_mae5_pct",
+                    "n_ret10", "avg_ret10_pct", "win10_pct", "n_ret20", "avg_ret20_pct", "win20_pct",
+                    "paper_closed", "paper_win_pct", "paper_avg_net_pct"]
+
+
+def sim_read_csv(path, cols):
+    """손상된 파일을 절대 빈 CSV로 대체하지 않는다."""
+    if not os.path.isfile(path):
+        return pd.DataFrame(columns=cols)
+    try:
+        x = pd.read_csv(path, encoding="utf-8-sig", dtype=str, keep_default_na=False)
+        if not set(cols).issubset(x.columns):
+            raise ValueError(f"컬럼 누락 {sorted(set(cols) - set(x.columns))}")
+        if "event_id" in cols and x.duplicated(subset=["event_id"]).any():
+            raise ValueError("event_id 중복")
+        return x.reindex(columns=cols).fillna("")
+    except Exception as exc:
+        raise RuntimeError(f"시뮬레이션 이력 손상 — 기존 파일 보호: {path}: {type(exc).__name__}: {exc}") from exc
+
+
+def sim_write_csv(path, df, cols):
+    os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
+    tmp = path + ".tmp"
+    df.reindex(columns=cols).to_csv(tmp, index=False, encoding="utf-8-sig")
+    os.replace(tmp, path)
+
+
+def sim_num(value, default=float("nan")):
+    try:
+        val = float(value)
+        return val if np.isfinite(val) else default
+    except (ValueError, TypeError):
+        return default
+
+
+def sim_event_id(base, code):
+    return f"{SIM_VERSION}|{base}|{str(code).zfill(6)}"
+
+
+def sim_choose_signal(result):
+    """실험용 진입 후보. 검증된 투자 전략이 아니며 기존 검색에는 영향 없음."""
+    if result.get("pullback_rebound"):
+        return "진입 후보", "눌림목 후 반등 조건 충족(실험)"
+    if (len(result.get("hits", [])) >= SIGNAL_ENTRY_MIN_HITS
+            and result.get("ma_label") == "상승"
+            and sim_num(result.get("box_pos"), 999) <= SIGNAL_ENTRY_MAX_BOX_POS):
+        return "진입 후보", "기관 2조건 이상 + 60일선 상승 + 박스 상단 과열 제한(실험)"
+    return "관심", "기관 수급 조건 충족, 추가 진입 확인 대기"
+
+
+def sim_new_events(results, existing):
+    """검색일/코드/버전으로 고정: 주말 수동 재실행도 같은 신호를 두 번 만들지 않음."""
+    known = set(existing["event_id"].astype(str)) if not existing.empty else set()
+    rows = []
+    for r in results:
+        eid = sim_event_id(r["date"], r["code"])
+        if eid in known:
+            continue
+        known.add(eid)
+        typ, why = sim_choose_signal(r)
+        rows.append({
+            "event_id": eid, "base_date": r["date"], "code": str(r["code"]).zfill(6),
+            "name": r["name"], "basis": BASIS_MODE, "sim_version": SIM_VERSION,
+            "signal_type": typ, "conds": ",".join(map(str, sorted(r["hits"]))),
+            "n_conds": len(r["hits"]), "signal_close": r["close"],
+            "inst_amt10_eok": r.get("inst_amt10", ""),
+            "concentration_pct": r.get("inst_concentration_pct", ""),
+            "ma_label": r.get("ma_label", ""), "box_pos": r.get("box_pos", ""),
+            "pullback_stage": r.get("pullback_stage", ""), "reason": why,
+            "alert_sent": "N",
+        })
+    if rows:
+        additions = pd.DataFrame(rows, columns=SIM_EVENT_COLS).fillna("")
+        existing = additions if existing.empty else pd.concat([existing, additions], ignore_index=True)
+    return existing, rows
+
+
+def sim_calendar(stock, begin, asof):
+    """달력일로 거래일을 추정하지 않고 KRX의 실제 정상 거래일 목록을 사용."""
+    for ticker in ("005930", "000660"):
+        try:
+            raw = stock.get_market_ohlcv_by_date(begin.strftime("%Y%m%d"),
+                                                  asof.strftime("%Y%m%d"), ticker)
+            if raw is not None and not raw.empty:
+                dates = sorted({pd.Timestamp(d).strftime("%Y-%m-%d") for d in raw.index})
+                # 평일 17시 실행: 당일 자료는 잠정이라 전일까지만 허용.
+                # 월요일의 직전 달력일은 일요일이어도 금요일 최종 자료를 사용.
+                if dates and 0 <= (asof - dt.date.fromisoformat(dates[-1])).days <= 5:
+                    return dates
+        except Exception as exc:
+            print("[모의매매] 거래일 조회 실패:", type(exc).__name__, _tg_error(exc))
+    return []
+
+
+def sim_candles(stock, code, begin, asof):
+    """KRX 확정된 시가/고가/저가/종가. 0원·누락/비정상 가격은 사용하지 않음."""
+    try:
+        raw = stock.get_market_ohlcv_by_date(begin.strftime("%Y%m%d"),
+                                              asof.strftime("%Y%m%d"), code)
+        if raw is None or raw.empty or not {"시가", "고가", "저가", "종가"}.issubset(raw.columns):
+            return {}
+        ans = {}
+        for d, row in raw.iterrows():
+            vals = tuple(sim_num(row[x]) for x in ("시가", "고가", "저가", "종가"))
+            o, h, l, c = vals
+            if all(np.isfinite(v) and v > 0 for v in vals) and l <= min(o, c) and h >= max(o, c) and l <= h:
+                ans[pd.Timestamp(d).strftime("%Y-%m-%d")] = vals
+        return ans
+    except Exception as exc:
+        print("[모의매매] OHLC 조회 보류:", code, type(exc).__name__, _tg_error(exc))
+        return {}
+
+
+def sim_add_missing_outcomes(events, outcomes):
+    seen = set(outcomes["event_id"]) if not outcomes.empty else set()
+    rows = []
+    for r in events.to_dict("records"):
+        if r["event_id"] not in seen:
+            rows.append({"event_id": r["event_id"], "base_date": r["base_date"],
+                         "code": r["code"], "signal_type": r["signal_type"],
+                         "sim_version": r["sim_version"], "status": "진입 대기"})
+            seen.add(r["event_id"])
+    if rows:
+        additions = pd.DataFrame(rows, columns=SIM_OUTCOME_COLS).fillna("")
+        outcomes = additions if outcomes.empty else pd.concat([outcomes, additions], ignore_index=True).fillna("")
+    return outcomes
+
+
+def sim_add_pending_paper(events, paper):
+    existing = set(paper["event_id"]) if not paper.empty else set()
+    active_codes = set(paper.loc[paper["status"].isin(["진입 대기", "보유중"]), "code"])
+    rows = []
+    for row in events.sort_values(["base_date", "code"]).to_dict("records"):
+        if row["signal_type"] != "진입 후보" or row["event_id"] in existing:
+            continue
+        active = row["code"] in active_codes
+        rows.append({"event_id": row["event_id"], "base_date": row["base_date"],
+                     "code": row["code"], "name": row["name"], "sim_version": SIM_VERSION,
+                     "status": "중복진입 제외" if active else "진입 대기",
+                     "skip_reason": "동일종목 기존 가상 포지션 보유" if active else "",
+                     "exit_notice_sent": "N"})
+        existing.add(row["event_id"])
+        if not active:
+            active_codes.add(row["code"])
+    if rows:
+        additions = pd.DataFrame(rows, columns=SIM_PAPER_COLS).fillna("")
+        paper = additions if paper.empty else pd.concat([paper, additions], ignore_index=True).fillna("")
+    return paper
+
+
+def sim_update_outcomes(outcomes, calendar, prices):
+    """다음 거래일 시가 진입. N거래일째 종가, N일간 최대 고가·최저 저가를 기록."""
+    indices = {day: i for i, day in enumerate(calendar)}
+    for idx, row in outcomes.iterrows():
+        if str(row.get("ret20_pct", "")) != "":
+            continue
+        d0 = indices.get(row["base_date"])
+        if d0 is None or d0 + 1 >= len(calendar):
+            continue
+        entry_date = calendar[d0 + 1]
+        p = prices.get(row["code"], {})
+        if entry_date not in p:
+            continue
+        # 최초 가상 진입가를 이후 API 가격 정정이 발생해도 임의로 변경하지 않는다.
+        if row.get("entry_date", ""):
+            if row["entry_date"] != entry_date:
+                raise RuntimeError("신호 진입 거래일 기록 불일치: " + str(row["event_id"]))
+            entry_open = sim_num(row.get("entry_open"))
+            if not np.isfinite(entry_open) or entry_open <= 0:
+                raise RuntimeError("신호 진입 가격 손상: " + str(row["event_id"]))
+        else:
+            entry_open = p[entry_date][0]
+            outcomes.at[idx, "entry_date"] = entry_date
+            outcomes.at[idx, "entry_open"] = round(entry_open, 4)
+        outcomes.at[idx, "status"] = "추적중"
+        for n in SIM_HORIZONS:
+            col = f"ret{n}_pct"
+            if row.get(col, "") != "" or d0 + n >= len(calendar):
+                continue
+            days = calendar[d0 + 1: d0 + n + 1]
+            if len(days) < n or any(day not in p for day in days):
+                continue
+            end_close = p[days[-1]][3]
+            highs = [p[day][1] for day in days]
+            lows = [p[day][2] for day in days]
+            outcomes.at[idx, col] = round((end_close / entry_open - 1) * 100, 3)
+            outcomes.at[idx, f"mfe{n}_pct"] = round((max(highs) / entry_open - 1) * 100, 3)
+            outcomes.at[idx, f"mae{n}_pct"] = round((min(lows) / entry_open - 1) * 100, 3)
+        if str(outcomes.at[idx, "ret20_pct"]) != "":
+            outcomes.at[idx, "status"] = "20일 평가완료"
+    return outcomes
+
+
+def sim_update_paper(paper, calendar, prices):
+    """가상 매매: 다음 거래일 시가 진입; 손절 우선, 익절, 10일 종료. 주문은 발생하지 않음."""
+    pos = {day: i for i, day in enumerate(calendar)}
+    for ix, row in paper.iterrows():
+        if row["status"] not in ("진입 대기", "보유중"):
+            continue
+        i0 = pos.get(row["base_date"])
+        if i0 is None or i0 + 1 >= len(calendar):
+            continue
+        candles = prices.get(row["code"], {})
+        entry_day = calendar[i0 + 1]
+        if entry_day not in candles:
+            continue
+        if row["status"] == "진입 대기":
+            enter = candles[entry_day][0]
+            shares = int(PAPER_NOTIONAL_KRW // enter)
+            if shares < 1:
+                paper.at[ix, "status"] = "가상원금 초과 제외"
+                paper.at[ix, "skip_reason"] = "가상 원금으로 1주도 매수 불가"
+                continue
+            paper.at[ix, "entry_date"] = entry_day
+            paper.at[ix, "entry_price"] = round(enter, 4)
+            paper.at[ix, "shares"] = shares
+            paper.at[ix, "notional_krw"] = round(shares * enter, 2)
+            paper.at[ix, "status"] = "보유중"
+        else:
+            enter = sim_num(row["entry_price"])
+            if not np.isfinite(enter) or enter <= 0:
+                raise RuntimeError("모의 포지션 진입가격 손상: " + str(row["event_id"]))
+        stop = enter * (1 - PAPER_STOP_PCT / 100)
+        take = enter * (1 + PAPER_TAKE_PCT / 100)
+        highs, lows = [], []
+        for day_no, day in enumerate(calendar[i0 + 1:i0 + 1 + PAPER_MAX_HOLD_SESSIONS], 1):
+            if day not in candles:  # 거래정지/조회 누락이면 다음 일수로 건너뛰어 가상 청산하지 않음
+                break
+            op, hi, lo, cl = candles[day]
+            highs.append(hi)
+            lows.append(lo)
+            paper.at[ix, "latest_close"] = cl
+            paper.at[ix, "last_price_date"] = day
+            paper.at[ix, "unrealized_pct"] = round((cl / enter - 1) * 100, 3)
+            paper.at[ix, "max_favorable_pct"] = round((max(highs) / enter - 1) * 100, 3)
+            paper.at[ix, "max_adverse_pct"] = round((min(lows) / enter - 1) * 100, 3)
+            # 갭 하락/상승은 실제 시가로 계산. 동일 봉에 손절·익절 함께 도달하면 보수적으로 손절 우선.
+            exit_price = None
+            reason = ""
+            if op <= stop:
+                exit_price, reason = op, "손절(갭하락)"
+            elif op >= take:
+                exit_price, reason = op, "익절(갭상승)"
+            elif lo <= stop:
+                exit_price, reason = stop, "손절"
+            elif hi >= take:
+                exit_price, reason = take, "익절"
+            elif day_no >= PAPER_MAX_HOLD_SESSIONS:
+                exit_price, reason = cl, "기간만료"
+            if exit_price is not None:
+                gross = (exit_price / enter - 1) * 100
+                paper.at[ix, "status"] = "모의청산"
+                paper.at[ix, "exit_date"] = day
+                paper.at[ix, "exit_price"] = round(exit_price, 4)
+                paper.at[ix, "exit_reason"] = reason
+                paper.at[ix, "gross_pct"] = round(gross, 3)
+                paper.at[ix, "net_pct"] = round(gross - PAPER_ROUNDTRIP_COST_PCT, 3)
+                break
+    return paper
+
+
+def sim_make_summary(events, outcomes, paper, asof):
+    """조건 조합/기관집중도/기술추세별 완성된 구간의 표본만 집계."""
+    if events.empty:
+        return pd.DataFrame(columns=SIM_SUMMARY_COLS)
+    retcols = ["event_id"] + [f"ret{n}_pct" for n in SIM_HORIZONS] + ["mfe5_pct", "mae5_pct"]
+    j = events[["event_id", "signal_type", "conds", "concentration_pct", "ma_label"]].merge(
+        outcomes[retcols], on="event_id", how="left")
+    concentrate = pd.to_numeric(j["concentration_pct"], errors="coerce")
+    j["집중도"] = concentrate.apply(lambda x: "미확인" if pd.isna(x) else
+                                ("2% 미만" if x < 2 else ("2~5%" if x < 5 else "5% 이상")))
+    segments = [("조건조합", "conds"), ("기관집중도", "집중도"), ("기술추세", "ma_label")]
+    rows = []
+    for kind, col in segments:
+        for (typ, segment), g in j.groupby(["signal_type", col]):
+            ids = set(g["event_id"])
+            px = paper.loc[(paper["event_id"].isin(ids)) & (paper["status"] == "모의청산")]
+            net = pd.to_numeric(px["net_pct"], errors="coerce").dropna()
+            d = {"asof": asof, "sim_version": SIM_VERSION, "signal_type": typ,
+                 "segment_type": kind, "segment": segment, "n_signals": len(g),
+                 "paper_closed": len(net), "paper_win_pct": round((net > 0).mean()*100, 1) if len(net) else "",
+                 "paper_avg_net_pct": round(net.mean(), 3) if len(net) else ""}
+            for n in SIM_HORIZONS:
+                vals = pd.to_numeric(g[f"ret{n}_pct"], errors="coerce").dropna()
+                d[f"n_ret{n}"] = len(vals)
+                d[f"avg_ret{n}_pct"] = round(vals.mean(), 3) if len(vals) else ""
+                if n in (5, 10, 20):
+                    d[f"win{n}_pct"] = round((vals > 0).mean()*100, 1) if len(vals) else ""
+                if n == 5:
+                    d["avg_mfe5_pct"] = round(pd.to_numeric(g["mfe5_pct"], errors="coerce").mean(), 3) if len(vals) else ""
+                    d["avg_mae5_pct"] = round(pd.to_numeric(g["mae5_pct"], errors="coerce").mean(), 3) if len(vals) else ""
+            rows.append(d)
+    return pd.DataFrame(rows, columns=SIM_SUMMARY_COLS)
+
+
+def sim_notify(events, paper, now_date):
+    """성공한 텔레그램 알림에만 알림 상태 기록. 자동매매/주문은 일절 없음."""
+    unnotified = events.index[events["alert_sent"] != "Y"]
+    if len(unnotified):
+        pending = events.loc[unnotified]
+        entries = pending.loc[pending["signal_type"] == "진입 후보"]
+        n_interest = int((pending["signal_type"] == "관심").sum())
+        lines = ["🧪 <b>Stock Alarm | 실험용 매매 신호</b>",
+                 f"신규 관심 {n_interest} / 진입 후보 {len(entries)}종목",
+                 "진입 후보는 관찰 신호이며 매수 권유·실제 주문이 아닙니다."]
+        for r in entries.to_dict("records"):
+            lines.append(f"• <b>{esc(r['name'])}</b> ({esc(r['code'])}) · 조건 {esc(r['conds'])}"
+                         f" / 신호종가 {sim_num(r['signal_close'],0):,.0f}원"
+                         f" / {esc(r['reason'])}")
+        lines.append("가상 진입: 다음 거래일 시가 · 손절 -7% / 익절 +12% / 최대 10일")
+        if tg_send_long("\n".join(lines), use_html=True):
+            events.loc[unnotified, "alert_sent"] = "Y"
+        else:
+            print("[모의매매] 신규 신호 알림 실패: 다음 실행에서 재시도")
+    notify_exit = paper.index[(paper["status"] == "모의청산") & (paper["exit_notice_sent"] != "Y")]
+    for ix in notify_exit:
+        r = paper.loc[ix]
+        msg = (f"📊 <b>가상 청산(실제 주문 아님)</b>\n{esc(r['name'])} ({r['code']})"
+               f"\n{esc(r['exit_date'])} · {esc(r['exit_reason'])}"
+               f"\n가상 매매 수익률 {sim_num(r['net_pct'],0):+.2f}% (임의 비용 {PAPER_ROUNDTRIP_COST_PCT:.2f}%p 반영)")
+        if tg_send(msg, use_html=True):
+            paper.at[ix, "exit_notice_sent"] = "Y"
+    # 장중 실시간 손절 알림이 아니라, 저녁 확정 OHLC 갱신 후 하루 1회 주의 알림.
+    for ix, r in paper.loc[paper["status"] == "보유중"].iterrows():
+        pnl = sim_num(r["unrealized_pct"])
+        if (np.isfinite(pnl) and pnl <= -PAPER_WATCH_PCT and r.get("last_price_date", "")
+                and r["risk_notice_date"] != r["last_price_date"]):
+            msg = (f"⚠ <b>모의 보유 매도 주의</b>\n{esc(r['name'])} ({r['code']})"
+                   f"\n모의 평가손익 {pnl:+.2f}%, 실제 매도 주문 없음")
+            if tg_send(msg, use_html=True):
+                paper.at[ix, "risk_notice_date"] = r["last_price_date"]
+
+
+def process_virtual_signals(results, base_date, krx_stock, now):
+    """분석/알림/모의매매만. 신호는 신호일 종가 후 생성, 다음 거래일 시가부터 추적."""
+    if krx_stock is None:
+        print("[모의매매] KRX 조회기 없음: 모의매매 보류")
+        return
+    events = sim_read_csv(SIGNAL_EVENT_PATH, SIM_EVENT_COLS)
+    outcomes = sim_read_csv(SIGNAL_OUTCOME_PATH, SIM_OUTCOME_COLS)
+    paper = sim_read_csv(PAPER_TRADE_PATH, SIM_PAPER_COLS)
+    _ = sim_read_csv(SIGNAL_SUMMARY_PATH, SIM_SUMMARY_COLS)  # 손상된 요약 파일도 덮어쓰기 금지
+    events, new_rows = sim_new_events(results, events)
+    outcomes = sim_add_missing_outcomes(events, outcomes)
+    # 기존 포지션의 전일 청산 여부 확인 후 새로운 가상진입 신호의 중복 여부를 판정한다.
+    # 신호일 자체는 확정되지 않은 장 마감 자료일 수 있음. 후속 성과·모의체결은 20시 이후 확정 일봉만 사용.
+    asof = dt.date.fromisoformat(base_date)
+    if now.date() == asof and now.hour < 20:
+        asof -= dt.timedelta(days=1)
+    active = events.loc[events["base_date"] <= asof.isoformat()]
+    if len(active):
+        earliest = min(dt.date.fromisoformat(d) for d in active["base_date"])
+        # 과거 모든 시점 전체 재조회 대신 최근 최대 180일의 미완성 신호만 조회.
+        begin = max(earliest - dt.timedelta(days=7), asof - dt.timedelta(days=180))
+        calendar = sim_calendar(krx_stock, begin, asof)
+    else:
+        calendar = []
+    if active.size and not calendar:
+        print("[모의매매] KRX 거래일 확보 불가: 신호는 보존하고 성과·체결은 보류")
+    if calendar:
+        complete_ids = set(outcomes.loc[outcomes["ret20_pct"] != "", "event_id"])
+        todo = events.loc[(~events["event_id"].isin(complete_ids)) &
+                          (events["base_date"] < calendar[-1]), ["base_date", "code"]]
+        trade_codes = set(paper.loc[paper["status"].isin(["진입 대기", "보유중"]), "code"])
+        ordered = list(dict.fromkeys(list(paper.loc[paper["status"].isin(["진입 대기", "보유중"]), "code"]) +
+                                     list(todo.sort_values("base_date")["code"])))
+        limited = ordered[:PAPER_MAX_CODES_PER_RUN]
+        if len(ordered) > len(limited):
+            print(f"[모의매매] 조회 제한: {len(limited)}/{len(ordered)}종목 (미처리 {len(ordered)-len(limited)}종목 다음 실행)")
+        prices = {}
+        for code in limited:
+            bases = list(events.loc[events["code"] == code, "base_date"])
+            min_date = max(min(dt.date.fromisoformat(d) for d in bases) - dt.timedelta(days=5), begin)
+            prices[code] = sim_candles(krx_stock, code, min_date, asof)
+        outcomes = sim_update_outcomes(outcomes, calendar, prices)
+        paper = sim_update_paper(paper, calendar, prices)
+    paper = sim_add_pending_paper(events, paper)
+    summary = sim_make_summary(events, outcomes, paper, base_date)
+    # 누락/오류가 있는 CSV가 하나라도 있으면 위 읽기 시점에서 중단하며 원본 불변.
+    sim_write_csv(SIGNAL_EVENT_PATH, events, SIM_EVENT_COLS)
+    sim_write_csv(SIGNAL_OUTCOME_PATH, outcomes, SIM_OUTCOME_COLS)
+    sim_write_csv(PAPER_TRADE_PATH, paper, SIM_PAPER_COLS)
+    sim_write_csv(SIGNAL_SUMMARY_PATH, summary, SIM_SUMMARY_COLS)
+    sim_notify(events, paper, now.date().isoformat())
+    # 실제 전송 성공한 건만 커밋 대상 이력에 추가.
+    sim_write_csv(SIGNAL_EVENT_PATH, events, SIM_EVENT_COLS)
+    sim_write_csv(PAPER_TRADE_PATH, paper, SIM_PAPER_COLS)
+    print(f"[모의매매] 신규 신호 {len(new_rows)} / 누적 신호 {len(events)} / "
+          f"가상 보유 {int((paper['status']=='보유중').sum())} / "
+          f"가상 청산 {int((paper['status']=='모의청산').sum())} / 실제 주문 0")
+
 # ---------------------------------------------------------------- 실행
 # 저녁 main은 GitHub Actions 예약 시각(17:07)에 KRX 조회·계산을 시작하며,
 # 모든 계산이 완료되면 시각 대기 없이 즉시 텔레그램 결과를 전송한다.
@@ -4011,6 +4435,15 @@ def main():
                 tg_send_long(perf_msg, use_html=True)
     except Exception as e:
         print("성과 기록 처리 오류:", e)
+    # 조건 검색 결과와 별도: 실험용 매매 신호 및 과거 신호의 가상 성과(실제 주문 없음).
+    try:
+        process_virtual_signals(results, base_date, out.get("krx_stock"), now)
+    except Exception as exc:
+        print("[모의매매] 신호/가상성과 처리 오류: 기존 검색·텔레그램·이력 보존:",
+              type(exc).__name__, _tg_error(exc))
+        # 별도 부가 기능의 오류가 기존 조건표/주간 보고를 막지 않는다.
+        tg_send("⚠ Stock Alarm 실험용 신호·모의매매 처리 오류. "
+                "기존 조건표는 유지되었지만 새 성과 기록이 갱신되지 않았습니다. GitHub 로그를 확인해주세요.")
     # 조건표·기관/연기금 현황판 발송 후 누락된 최신 주간 보고도 복구한다.
     # 성과 조회에 실패하더라도 이 부분은 기존 검색 알림을 막지 않도록 별도로 보호한다.
     try:
