@@ -130,6 +130,7 @@ TOP_N = 40              # 기관 순매수 TOP 몇 종목
 TOP_DAYS = 5            # 최근 몇 거래일 기준
 SEND_PF = True          # 연기금 순매수 TOP 40 + 기관·연기금 겹침 종목 메시지 전송 (KRX 출처에서만 가능)
 OVERLAP_RANK = 20       # 겹침 종목: 기관 TOP N 과 연기금 TOP N 에 모두 든 종목
+TOP40_SENT_PAGES = set()     # 같은 TOP40 묶음에서 이미지 전송 성공한 시작순위(0,20)
 TOP_FORMAT = "image"    # TOP 40 표시 방식: image(표 이미지) / text(글자) / both  (이미지가 실패하면 자동으로 글자로 대체)
 COND_FORMAT = "image"   # 조건 1·2·3 표시 방식: image(표 이미지) / text(글자) / both  (이미지가 실패하면 자동으로 글자로 대체)
 COND_IMAGE_STYLE = "grouped"  # grouped: 조건 ①②③ 완결 블록을 한 장에 들어가는 만큼만 묶어 전송
@@ -161,8 +162,8 @@ def is_preferred_share(name):
     return bool(re.search(r"(?:[1-9]?우(?:[A-Z])?|우선)$", str(name).strip(), re.IGNORECASE))
 
 
-def krx_preferred_codes(latest, market):
-    """KRX 시장 전체의 우선주를 일괄 조회. API 실패 시 기존 상위 종목은 유지."""
+def krx_preferred_codes(latest, market, strict=False):
+    """KRX 우선주 목록. 저녁 main에서는 목록 오류를 부분 검색으로 숨기지 않음."""
     try:
         from pykrx.website import krx
         names = krx.get_market_ticker_and_name(latest, market)
@@ -172,6 +173,9 @@ def krx_preferred_codes(latest, market):
                 if CODE_RE.fullmatch(str(code)) and is_preferred_share(name)
                 and not is_excluded(name)]
     except Exception as exc:
+        if strict:
+            raise RuntimeError(f"KRX {market} 우선주 목록 검증 실패 (검색 누락 방지): "
+                               f"{type(exc).__name__}: {str(exc)[:100]}") from exc
         print(f"[KRX] {market} 전체 우선주 목록 조회 불가: {type(exc).__name__}"
               " (기존 시가총액 상위 종목 안의 우선주는 계속 포함)")
         return []
@@ -513,22 +517,35 @@ def krx_collect(stock):
 
     markets = ("KOSPI", "KOSDAQ")
     panels = {}  # 날짜 -> DataFrame(index=종목코드, close/vol/inst/val)
+    market_counts = {m: [] for m in markets}  # 양 시장 별 전체 종목 수의 급격한 감소 감지
     for d in reversed(dates):  # 최신 날짜부터
         frames = []
         for m in markets:
             oh = krx_ohlcv(stock, d, m)
-            if oh is None:
-                continue
+            if oh is None or oh.empty:
+                raise RuntimeError(f"KRX 필수 시장 일봉 미수신: {d} {m} (부분 검색 차단)")
+            if oh.index.has_duplicates or "거래대금" not in oh.columns:
+                raise RuntimeError(f"KRX 일봉 종목 중복/거래대금 누락: {d} {m}")
             net, net_val = krx_net_both(stock, d, m)
-            if net is None or net_val is None:
-                raise RuntimeError(f"KRX 기관 순매수금액 미수신: {d} {m} (정확한 금액 없이 검색 불가)")
+            if net is None or net_val is None or net.empty or net_val.empty:
+                raise RuntimeError(f"KRX 기관 순매수금액 미수신: {d} {m} (부분 검색 차단)")
+            if net.index.has_duplicates or net_val.index.has_duplicates:
+                raise RuntimeError(f"KRX 기관 자료 종목코드 중복: {d} {m}")
+            # 실제 응답 행에 있는 파싱 실패/무한대 값은 절대 0원으로 보정하지 않는다.
+            for label, series in (("수량", net), ("금액", net_val)):
+                if not np.isfinite(pd.to_numeric(series, errors="coerce").to_numpy(dtype=float)).all():
+                    raise RuntimeError(f"KRX 기관 {label} 파싱 실패: {d} {m}")
+            if not (set(oh.index) & set(net_val.index)):
+                raise RuntimeError(f"KRX 일봉-기관 코드 교집합 없음: {d} {m}")
             f = pd.DataFrame({"close": pd.to_numeric(oh["종가"], errors="coerce"),
-                              "vol": pd.to_numeric(oh["거래량"], errors="coerce")})
-            f["val"] = (pd.to_numeric(oh["거래대금"], errors="coerce")
-                        if "거래대금" in oh.columns else float("nan"))
-            f["inst"] = net.reindex(f.index).fillna(0) if net is not None else float("nan")
-            f["inst_val"] = net_val.reindex(f.index).fillna(0)  # KRX에 행이 없는 종목은 기관 순매수 0원으로 처리
+                              "vol": pd.to_numeric(oh["거래량"], errors="coerce"),
+                              "val": pd.to_numeric(oh["거래대금"], errors="coerce")})
+            # 누락된 기관 자료 행은 실제 0원인지 수신 누락인지 확인할 수 없으므로 NaN 유지.
+            # 후보 검증에서는 해당 종목을 제외하며, TOP40 합산에서도 해당 일자를 제외한다.
+            f["inst"] = net.reindex(f.index)
+            f["inst_val"] = net_val.reindex(f.index)
             f["mkt"] = m
+            market_counts[m].append((d, len(f)))
             frames.append(f)
         panel = pd.concat(frames) if frames else None
         valid = panel is not None and not panel.empty and panel["inst"].notna().any()
@@ -544,6 +561,14 @@ def krx_collect(stock):
         LAST_INFO["msg"] = LAST_INFO["msg"] or f"KRX 자료가 부족함 ({len(panels)}일)"
         return None
 
+    # 날짜별 시장 종목 수가 다른 날짜의 80% 미만이면 부분 API 응답으로 간주.
+    for m, observations in market_counts.items():
+        if len(observations) < need:
+            raise RuntimeError(f"KRX {m} 시장 날짜 누락 {len(observations)}/{need}")
+        typical = max(n for _, n in observations)
+        for day, count in observations:
+            if count < typical * 0.80:
+                raise RuntimeError(f"KRX {m} 종목 수 급감: {day} {count}/{typical} (부분 데이터 전송 차단)")
     ds = sorted(panels)  # 오래된 -> 최신
     latest = ds[-1]
     # 시가총액 상위 종목 선택
@@ -558,11 +583,10 @@ def krx_collect(stock):
                     CAPS_EOK[str(c_)] = float(v_) / 1e8  # 원 -> 억원
         except Exception as e:
             LAST_INFO["msg"] = f"KRX 시가총액 조회 오류 {type(e).__name__}: {str(e)[:100]}"
-        if codes is None:  # 시가총액을 못 받으면 거래대금 순으로 대체
-            sub = panels[latest]
-            sub = sub[sub["mkt"] == m].sort_values("val", ascending=False)
-            codes = list(sub.index[:PER_MARKET_COUNT])
-        preferred = krx_preferred_codes(latest, m)
+        if codes is None:  # 유동성 순위로 조용히 대체하면 검색 모집단이 달라짐
+            raise RuntimeError(f"KRX {m} 시가총액 상위 종목 조회 실패 (거래대금순 대체 금지): "
+                               + (LAST_INFO["msg"] or "시가총액 자료 없음"))
+        preferred = krx_preferred_codes(latest, m, strict=True)
         available = set(panels[latest].index)
         extra = [code for code in preferred if code in available and code not in codes]
         print(f"[KRX] {m}: 시가총액 상위 {len(codes)}개 + 추가 우선주 {len(extra)}개")
@@ -572,14 +596,20 @@ def krx_collect(stock):
     vol_df = pd.DataFrame({d: panels[d]["vol"] for d in ds})
     inst_df = pd.DataFrame({d: panels[d]["inst"] for d in ds})
     val_df = pd.DataFrame({d: panels[d]["val"] for d in ds})
+    inst_val_df = pd.DataFrame({d: panels[d]["inst_val"] for d in ds})  # 실제 수급금액 1회 생성
+    for market in markets:
+        market_codes = panels[ds[-1]].loc[panels[ds[-1]]["mkt"] == market]
+        missing = int(market_codes["inst_val"].isna().sum())
+        print(f"[KRX 자료검증] {market} {ds[-1]}: 전체 {len(market_codes)}종목 / 기관 금액 미제공 {missing}종목(기본 검색 제외)")
 
     # TOP 40 용: 시장 전체의 '기관 순매수 거래대금(실제 체결금액)' 5일 합계 (억원)
     KRX_PANELS.clear()
     TOP_AMT_EOK.clear()
     TOP_TODAY_EOK.clear()
-    KRX_PANELS.update({"ds": ds, "close": close_df, "vol": vol_df, "inst": inst_df})
+    KRX_PANELS.update({"ds": ds, "close": close_df, "vol": vol_df,
+                       "inst": inst_df, "inst_val": inst_val_df})
     try:
-        iv_df = pd.DataFrame({d: panels[d]["inst_val"] for d in ds})
+        iv_df = inst_val_df
         for code, v in (iv_df[ds[-1]].dropna() / 1e8).items():
             TOP_TODAY_EOK[str(code)] = float(v)
         last = iv_df[ds[-TOP_DAYS:]]
@@ -589,7 +619,6 @@ def krx_collect(stock):
     except Exception as e:
         print("KRX 순매수 거래대금 집계 실패:", type(e).__name__, e)
     krx_collect_pf(stock, ds, markets)   # 연기금 TOP 40 용 (KRX 출처에서만)
-    inst_val_df = pd.DataFrame({d: panels[d]["inst_val"] for d in ds})  # 기관 순매수 거래대금(원), 실제 체결금액
     out = {}
     for code in dict.fromkeys(universe):
         if code not in close_df.index:
@@ -620,7 +649,7 @@ def krx_collect_pf(stock, ds, markets):
                         break
                 if v is not None:
                     parts.append(v)
-            if parts:
+            if len(parts) == len(markets):
                 frames[d] = pd.concat(parts)
             if n_day == 0 and not frames:   # 첫 날부터 못 받으면 투자자 이름이 맞지 않는 것 -> 바로 중단
                 PF_ERR["msg"] = "연기금 순매수 거래대금을 받지 못함 / " + (LAST_INFO["msg"] or "응답 없음")
@@ -628,11 +657,12 @@ def krx_collect_pf(stock, ds, markets):
         if len(frames) < len(ds):
             PF_ERR["msg"] = f"연기금 자료가 {len(frames)}/{len(ds)}일만 조회됨 / " + LAST_INFO["msg"]
             return
-        pf_df = pd.DataFrame({d: frames[d] for d in ds}).fillna(0)
+        pf_df = pd.DataFrame({d: frames[d] for d in ds})
         last5 = pf_df[ds[-TOP_DAYS:]]
         for code, v in (pf_df[ds[-1]].dropna() / 1e8).items():
             PF_TODAY_EOK[str(code)] = float(v)
-        for code, v in (last5.sum(axis=1) / 1e8).items():
+        valid5 = last5.notna().all(axis=1)
+        for code, v in (last5.sum(axis=1)[valid5] / 1e8).items():
             PF_AMT_EOK[str(code)] = float(v)
         PF_PANELS["val"] = pf_df
         PF_PANELS["ds"] = ds
@@ -654,7 +684,7 @@ def krx_pf_rows(limit=80):
         if code in P["close"].index and code in Q["val"].index:
             rows[code] = (code, pd.DataFrame({
                 "date": P["ds"], "close": P["close"].loc[code].values, "vol": P["vol"].loc[code].values,
-                "inst": Q["val"].loc[code].reindex(P["ds"]).fillna(0).values}))
+                "inst": Q["val"].loc[code].reindex(P["ds"]).values}))
     return rows or None
 
 
@@ -669,7 +699,8 @@ def krx_top_rows(limit=80):
         if code in P["close"].index:
             rows[code] = (code, pd.DataFrame({
                 "date": P["ds"], "close": P["close"].loc[code].values,
-                "vol": P["vol"].loc[code].values, "inst": P["inst"].loc[code].values}))
+                "vol": P["vol"].loc[code].values, "inst": P["inst"].loc[code].values,
+                "inst_val": P["inst_val"].loc[code].values}))
     return rows or None
 
 
@@ -870,7 +901,7 @@ def analyze_rows(code, name, d21):
     close = float(d20["close"].iloc[-1])
     box_pos = 50.0 if hi == lo else (close - lo) / (hi - lo) * 100
     prim = ma_  # 기관 순매수금액만 판정
-    i_sign, i_n, i_days = inst_streak_of(d21["inst"])
+    i_sign, i_n, i_days = inst_streak_of(d21["inst_val"])
 
     return {
         "code": code, "name": name, "hits": hits, "date": last_date,
@@ -1015,8 +1046,9 @@ def load_history():
         try:
             df = pd.read_csv(HISTORY_PATH, encoding="utf-8-sig", dtype=str)
         except Exception as e:
-            print("성과 기록 읽기 실패:", e)
-            df = pd.DataFrame(columns=HIST_COLS)
+            raise RuntimeError(f"성과 기록 손상/읽기 실패, 원본 보호: {type(e).__name__}: {str(e)[:120]}") from e
+        if not df.empty and not {"base_date", "code"}.issubset(df.columns):
+            raise RuntimeError("성과 기록 필수 열 누락: 원본 보호를 위해 덮어쓰기 차단")
     else:
         df = pd.DataFrame(columns=HIST_COLS)
     for c in HIST_COLS:
@@ -1044,7 +1076,9 @@ def load_history():
 
 def save_history(df):
     os.makedirs(os.path.dirname(HISTORY_PATH) or ".", exist_ok=True)
-    df.to_csv(HISTORY_PATH, index=False, encoding="utf-8-sig")
+    temp = HISTORY_PATH + ".tmp"
+    df.to_csv(temp, index=False, encoding="utf-8-sig")
+    os.replace(temp, HISTORY_PATH)
 
 
 # ── 전날 마지막 정상 검색 스냅샷: 누적 성과기록과 분리하여 관리 ──
@@ -1189,7 +1223,12 @@ def record_history(df, results):
             "r5": None, "r10": None, "r20": None,
         })
     if rows:
-        df = pd.concat([df, pd.DataFrame(rows, columns=HIST_COLS)], ignore_index=True)
+        new_rows = pd.DataFrame(rows, columns=HIST_COLS)
+        # 빈 열만 존재하는 프레임 합치기 경고 예방 및 구형 이력 컬럼 보존.
+        if df.empty:
+            df = new_rows
+        else:
+            df = pd.concat([df, new_rows], ignore_index=True)
         for c in NUM_COLS:
             df[c] = pd.to_numeric(df[c], errors="coerce")
     return df
@@ -1329,8 +1368,7 @@ def weekly_report_already_sent(report_date):
                (df["pullback_method"] == PULLBACK_METHOD)
         return len(df.loc[same]) >= 9  # 3개 그룹 × 3개 기간이 기록된 경우만 중복 발송 방지
     except Exception as e:
-        print("주간 보고 이력 확인 실패:", e)
-        return False
+        raise RuntimeError(f"주간 보고 이력 검증 실패, 중복 발송 방지: {type(e).__name__}: {str(e)[:120]}") from e
 
 
 def save_weekly_snapshot(records):
@@ -1345,25 +1383,31 @@ def save_weekly_snapshot(records):
         except Exception as e:
             print("기존 주간 보고 이력 읽기 실패 (원본 보존):", e)
             return False
-    df.to_csv(WEEKLY_PATH, index=False, encoding="utf-8-sig")
+    temp = WEEKLY_PATH + ".tmp"
+    df.to_csv(temp, index=False, encoding="utf-8-sig")
+    os.replace(temp, WEEKLY_PATH)
     return True
 
 
 def load_weekly_trading_sessions(reference_date):
-    """거래일 간격을 평일로 추측하지 않고 KRX 실제 종가 제공 날짜로 확인."""
-    # 최근 180달력일 전의 첫 신호도 거래일 기준으로 판정할 수 있게 여유분 확보.
-    need = int(WEEKLY_LOOKBACK_DAYS / 1.35) + 70
-    for reference_code in ("005930", "000660"):
-        h = get_history(reference_code, need)
-        if h is None or "date" not in h.columns:
-            continue
-        dates = sorted(set(str(v).replace("-", "") for v in h["date"].tolist()))
-        cutoff = (reference_date - dt.timedelta(days=WEEKLY_LOOKBACK_DAYS + 40)).strftime("%Y%m%d")
-        dates = [d for d in dates if cutoff <= d <= reference_date.strftime("%Y%m%d")]
-        if len(dates) > 25:
-            return dates
+    """KRX 실제 거래일을 충분한 기간(180일+중복판정 40일) 확보한다."""
+    begin = reference_date - dt.timedelta(days=WEEKLY_LOOKBACK_DAYS + 45)
+    stock = krx_import()
+    if stock is None:
+        return []
+    for code in ("005930", "000660"):
+        try:
+            raw = stock.get_market_ohlcv_by_date(begin.strftime("%Y%m%d"),
+                                                  reference_date.strftime("%Y%m%d"), code)
+            if raw is None or raw.empty or "종가" not in raw.columns:
+                continue
+            dates = sorted(set(d.strftime("%Y%m%d") for d in raw.index))
+            if len(dates) >= 110 and dates[-1] >= (reference_date - dt.timedelta(days=7)).strftime("%Y%m%d"):
+                return dates
+        except Exception as exc:
+            print("주간 거래일 데이터 조회 오류:", type(exc).__name__, _tg_error(exc))
+    print("주간 보고 보류: 180일 비교에 필요한 거래일 달력이 불완전합니다")
     return []
-
 
 def build_weekly_performance_message(history, report_date, sessions):
     """최초 그룹 신호의 수익률. 동일 코드×그룹의 20거래일 내 반복은 제외."""
@@ -1412,7 +1456,11 @@ def build_weekly_performance_message(history, report_date, sessions):
         subset = selected[group]
         lines.append(f"<b>{label}</b> | 독립 신호 {len(subset)}건 (반복 제외 {repeats[group]}건)")
         for n, col in ((5, "r5"), (10, "r10"), (20, "r20")):
-            values = pd.to_numeric(pd.Series([r.get(col) for r in subset], dtype="object"), errors="coerce").dropna()
+            values = pd.to_numeric(pd.Series([
+                r.get(col) if (r.get("session_date") in pos and
+                              pos[r.get("session_date")] + n < len(sessions) and
+                              sessions[pos[r.get("session_date")] + n] <= report_date.strftime("%Y%m%d"))
+                else None for r in subset], dtype="object"), errors="coerce").dropna()
             size = len(values)
             avg = round(float(values.mean()), 2) if size else None
             win = round(float((values > 0).mean()) * 100, 1) if size else None
@@ -1434,66 +1482,114 @@ def build_weekly_performance_message(history, report_date, sessions):
     return "\n".join(lines), snapshots
 
 
-def send_friday_performance(history, now, base_date):
-    """금요일 장 마감 저녁 검색 알림 뒤 별도 3그룹 보고. 동일 금요일 재전송 방지."""
-    if not SEND_WEEKLY_PERFORMANCE or now.weekday() != 4:
-        return
-    today = now.date()
-    if base_date != today.isoformat():
-        print("금요일 성과 보고 생략: 당일 KRX 기준일이 아닙니다:", base_date)
-        return
-    if weekly_report_already_sent(today.isoformat()):
-        print("금요일 성과 보고는 이미 발송되었습니다:", today)
-        return
-    sessions = load_weekly_trading_sessions(today)
+def due_weekly_report_date(now, base_date, sessions):
+    """가장 최근 완료된 주의 마지막 거래일: 금요일 휴장도 지원."""
     if not sessions:
-        print("금요일 성과 보고 생략: KRX 실제 거래일 조회 실패")
-        return
-    message, snapshots = build_weekly_performance_message(history, today, sessions)
+        return None
+    base = dt.date.fromisoformat(base_date)
+    today = now.date()
+    this_monday = today - dt.timedelta(days=today.weekday())
+    if today.weekday() >= 4:
+        week_start = this_monday
+    else:
+        week_start = this_monday - dt.timedelta(days=7)
+    week_end = week_start + dt.timedelta(days=6)
+    # 당일 KRX가 수신되지 않은 금요일에는 지난주 보고만 복구하고 이번주는 보류.
+    if today.weekday() == 4 and base < today:
+        week_start -= dt.timedelta(days=7)
+        week_end -= dt.timedelta(days=7)
+    candidates = [dt.datetime.strptime(d, "%Y%m%d").date() for d in sessions
+                  if week_start <= dt.datetime.strptime(d, "%Y%m%d").date() <= week_end
+                  and dt.datetime.strptime(d, "%Y%m%d").date() <= base]
+    return max(candidates) if candidates else None
+
+
+def send_friday_performance(history, now, base_date):
+    """누락된 가장 최근 주간 성과 보고를 이후 정상 검색에서 1회 복구한다."""
+    if not SEND_WEEKLY_PERFORMANCE:
+        return False
+    # 전체 검색이 정상 기준일일 때만 주간 보고 발송 (과거 자료 재조회는 제외).
+    expected = expected_base_date(now).isoformat()
+    if base_date != expected:
+        print("주간 보고 보류: KRX 기준일이 예상 거래일과 다름", base_date, expected)
+        return False
+    base = dt.date.fromisoformat(base_date)
+    sessions = load_weekly_trading_sessions(base)
+    if not sessions:
+        print("주간 보고 생략: KRX 실제 거래일 조회 실패")
+        return False
+    report_date = due_weekly_report_date(now, base_date, sessions)
+    if report_date is None or (now.date() - report_date).days > 14:
+        return False
+    if weekly_report_already_sent(report_date.isoformat()):
+        print("주간 성과 보고는 이미 발송되었습니다:", report_date)
+        return True
+    message, snapshots = build_weekly_performance_message(history, report_date, sessions)
     if len(message) > 3800:
-        print("금요일 성과 보고 생략: 메시지 길이 초과", len(message))
-        return
+        print("주간 성과 보고 보류: 메시지 길이 초과", len(message))
+        return False
+    if now.date() != report_date:
+        message = "📌 <b>미발송 주간 성과 보고 복구</b>\n" + message
     if tg_send(message, use_html=True):
         if not save_weekly_snapshot(snapshots):
-            print("경고: 주간 보고 텔레그램 발송은 성공했으나 CSV 기록에 실패했습니다")
-        else:
-            print("금요일 주간 성과 보고 전송 및 기록 완료:", today)
+            raise RuntimeError("주간 보고 전송 성공했으나 CSV 기록 실패 — 재실행 시 중복 가능")
+        print("주간 성과 보고 전송 및 기록 완료:", report_date)
+        return True
+    return False
+
 
 # ---------------------------------------------------------------- 텔레그램
+def _tg_error(value):
+    """비밀 토큰과 채팅 ID를 GitHub 로그에 출력하지 않도록 마스킹."""
+    message = str(value)
+    for secret in (TG_TOKEN, TG_CHAT_ID):
+        if secret:
+            message = message.replace(secret, "***")
+    return message[:200]
+
+
 def tg_send(text, use_html=False):
     if not TG_TOKEN or not TG_CHAT_ID:
         print("[오류] 텔레그램 토큰/채팅ID(Secrets)가 설정되지 않았습니다.")
-        print(text)
         return False
     url = f"https://api.telegram.org/bot{TG_TOKEN}/sendMessage"
     data = {"chat_id": TG_CHAT_ID, "text": text, "disable_web_page_preview": True}
     if use_html:
         data["parse_mode"] = "HTML"
-    try:
-        r = requests.post(url, data=data, timeout=15)
-        if r.status_code == 200:
-            print("텔레그램 전송 성공")
-            ok = True
-        else:
-            print("텔레그램 전송 실패:", r.status_code, r.text)
-            ok = False
-    except Exception as e:
-        print("텔레그램 전송 실패:", e)
-        ok = False
-    time.sleep(1)
-    return ok
-
+    for attempt in range(1, 4):
+        try:
+            r = requests.post(url, data=data, timeout=15)
+            body = r.json() if r.status_code == 200 else {}
+            if r.status_code == 200 and isinstance(body, dict) and body.get("ok") is True:
+                print(f"텔레그램 문자 전송 성공 ({attempt}/3회 시도)")
+                time.sleep(1)
+                return True
+            print("텔레그램 문자 전송 실패:", r.status_code, _tg_error(r.text))
+            retry_after = 0
+            if r.status_code == 429:
+                try:
+                    retry_after = int(r.json().get("parameters", {}).get("retry_after", 0))
+                except (ValueError, TypeError, AttributeError):
+                    pass
+        except Exception as e:
+            print("텔레그램 문자 전송 오류:", _tg_error(e))
+            retry_after = 0
+        if attempt < 3:
+            time.sleep(min(max(2 * attempt, retry_after), 60))
+    return False
 
 def tg_send_long(text, use_html=False):
     """줄 단위로 4000자 이하로 나눠 전송"""
     chunk = ""
+    sent = True
     for line in text.split("\n"):
         if len(chunk) + len(line) + 1 > 3800 and chunk:
-            tg_send(chunk, use_html=use_html)
+            sent = tg_send(chunk, use_html=use_html) and sent
             chunk = ""
         chunk += line + "\n"
     if chunk.strip():
-        tg_send(chunk, use_html=use_html)
+        sent = tg_send(chunk, use_html=use_html) and sent
+    return sent
 
 
 def send_plain(text):
@@ -1512,8 +1608,10 @@ def send_blocks(header, blocks, footer=""):
     if footer:
         cur += "\n\n" + footer
     chunks.append(cur)
+    ok = True
     for c in chunks:
-        tg_send(c, use_html=True)
+        ok = tg_send(c, use_html=True) and ok
+    return ok
 
 
 def esc(s):
@@ -1721,9 +1819,9 @@ def send_weekly_tech_guide(now, base_date):
 
 def send_condition_messages(results, total, nodata, base_date, source_label=""):
     if COND_FORMAT in ("image", "both") and COND_IMAGE_STYLE == "grouped":
-        send_grouped_condition_messages(results, total, nodata, base_date, source_label)
+        ok = send_grouped_condition_messages(results, total, nodata, base_date, source_label)
         if COND_FORMAT == "image":
-            return
+            return ok
     now = dt.datetime.now(KST).strftime("%Y-%m-%d %H:%M")
     for k in (1, 2, 3):
         icon, title, desc = COND_INFO[k]
@@ -2547,16 +2645,21 @@ def render_grouped_conditions_page(sections, base_date, source_label, page_no, p
 
 
 def send_grouped_condition_messages(results,total,nodata,base_date,source_label=""):
-    """조건별 3개 표를 묶어서 전송. 실패한 페이지만 문자 대체하며 전종목을 유지합니다."""
+    """조건별 3개 표를 묶어서 전송. 실패한 페이지만 문자 대체하고 전체 성공을 반환."""
     pages=grouped_condition_pages(results)
     now=dt.datetime.now(KST).strftime("%Y-%m-%d %H:%M")
+    all_sent = True
     for i,sections in enumerate(pages,1):
         counts=[sum(1 for r in results if k in r.get("hits",[])) for k in (1,2,3)]
         caption=(f"📊 <b>Stock Alarm | 조건①②③ 검색 결과</b> ({i}/{len(pages)})\n"
                  f"기준일 {esc(base_date)} · {now} · {esc(source_label)}\n"
                  f"조건① {counts[0]}종목 / ② {counts[1]}종목 / ③ {counts[2]}종목\n"
                  "종목명 앞 빨강 ●=3개, 주황 ●=2개 동시 충족 (조건번호는 충족조건 열 참조)")
-        png=render_grouped_conditions_page(sections,base_date,source_label,i,len(pages),total,nodata)
+        try:
+            png=render_grouped_conditions_page(sections,base_date,source_label,i,len(pages),total,nodata)
+        except Exception as exc:
+            print(f"조건표 렌더링 {i}/{len(pages)} 실패:", type(exc).__name__, _tg_error(exc))
+            png = None
         if png is not None and tg_send_photo(png,caption[:1000]):
             continue
         print(f"조건 통합표 {i}/{len(pages)} 사진 실패 → 해당 페이지만 글자로 전송")
@@ -2576,7 +2679,10 @@ def send_grouped_condition_messages(results,total,nodata,base_date,source_label=
                               f"당일 {today} / 기관 10일 {r.get('inst_amt10',0):+,.0f}억 / "
                               f"10일 기관 순매수 집중도 {concentrated} / "
                               f"기관 {inst_streak_text(r)} / 조건{k} {txt} / {esc(label)}")
-        send_blocks("⚠ 통합표 이미지 실패 · 문자 대체",blocks,"※ 조건표는 원래 3개 구분이며 이미지 전송 실패로 문자 전환")
+        if not send_blocks("⚠ 통합표 이미지 실패 · 문자 대체",blocks,"※ 조건표는 원래 3개 구분이며 이미지 전송 실패로 문자 전환"):
+            print(f"조건 통합표 {i}/{len(pages)} 사진·문자 모두 실패")
+            all_sent = False
+    return all_sent
 
 # ---------------------------------------------------------------- TOP 40 표 이미지
 # 모든 텔레그램 표 이미지는 나눔고딕만 사용합니다 (GitHub Actions: fonts-nanum 설치).
@@ -2811,16 +2917,16 @@ def tg_send_photo(png, caption):
                 files={"photo": ("top40.png", png, "image/png")},
                 timeout=30,
             )
-            if r.status_code == 200:
+            if r.status_code == 200 and isinstance(r.json(), dict) and r.json().get("ok") is True:
                 print(f"텔레그램 사진 전송 성공 ({attempt}/3회 시도)")
                 time.sleep(1)
                 return True
             print(f"텔레그램 사진 전송 실패 ({attempt}/3회 시도): "
-                  f"HTTP {r.status_code} {r.text[:150]}")
+                  f"HTTP {r.status_code} {_tg_error(r.text)}")
         except Exception as e:
             # 네트워크 오류 문자열에 bot 토큰이 포함될 수 있으므로 로그에서 숨긴다.
             print(f"텔레그램 사진 전송 실패 ({attempt}/3회 시도): "
-                  f"{str(e).replace(TG_TOKEN, '***')[:200]}")
+                  f"{_tg_error(e)}")
         if attempt < 3:
             wait_s = 2 * attempt  # 실패 후 2초, 4초 간격으로 2회 추가 시도
             print(f"텔레그램 사진 재시도: {wait_s}초 후 ({attempt + 1}/3회)")
@@ -2831,7 +2937,8 @@ def tg_send_photo(png, caption):
 
 
 def send_top40_images(picked, caps, base_date, source_label, actual=False, cmp_txt=""):
-    """표 이미지 2장(1~20위, 21~40위) 전송. 하나라도 만들지 못하면 False"""
+    """사진 성공 페이지를 기록해, 뒤 페이지 실패 시 이미 보낸 페이지를 다시 발송하지 않는다."""
+    TOP40_SENT_PAGES.clear()
     now = dt.datetime.now(KST).strftime("%Y-%m-%d %H:%M")
     sent = 0
     for a, b in ((0, 20), (20, 40)):
@@ -2847,6 +2954,7 @@ def send_top40_images(picked, caps, base_date, source_label, actual=False, cmp_t
                    f"{fresh_line()}")
         if not tg_send_photo(png, caption):
             return False
+        TOP40_SENT_PAGES.add(a)
         sent += 1
     return sent > 0
 
@@ -2882,7 +2990,9 @@ def top_metrics(d21):
     amt = float((inst5 * close.tail(TOP_DAYS)).sum() / 1e8)  # 억원 (순매수 수량 x 종가, 추정)
 
     # 기관 연속 순매수/순매도 일수 (가장 최근 날부터 같은 방향이 이어진 일수)
-    vals = [x for x in d["inst"].tolist()][::-1]
+    # 기관 TOP40은 실제 KRX 순매수금액, 연기금 TOP40은 연기금 금액으로 연속 수급 판정.
+    streak_series = d["inst_val"] if "inst_val" in d.columns else d["inst"]
+    vals = [x for x in streak_series.tolist()][::-1]
     sign = 1 if vals[0] > 0 else (-1 if vals[0] < 0 else 0)
     streak = 0
     if sign != 0:
@@ -2916,6 +3026,8 @@ def send_top40_messages(top_rows, base_date, source_label, krx_stock=None):
         act = TOP_AMT_EOK.get(code)
         if act is not None:                          # KRX 실제 순매수 거래대금이 있으면 그 값 사용
             m["amt"], m["amt_act"] = act, True
+        elif krx_stock is not None:
+            continue  # KRX 운영 모드에서는 추정 순매수금액으로 TOP 순위를 만들지 않음
         if m["amt"] <= 0:
             continue
         rows.append((code, name, m))
@@ -2966,7 +3078,7 @@ def send_top40_messages(top_rows, base_date, source_label, krx_stock=None):
     now = dt.datetime.now(KST).strftime("%Y-%m-%d %H:%M")
     for part, (a, b) in enumerate(((0, 20), (20, 40))):
         chunk = picked[a:b]
-        if not chunk:
+        if not chunk or (TOP_FORMAT == "image" and a in TOP40_SENT_PAGES):
             continue
         header = (f"🏦 <b>기관 순매수 금액 TOP {TOP_N}</b> ({a + 1}~{a + len(chunk)}위)\n"
                   f"최근 {TOP_DAYS}거래일 기관이 가장 많이 사들인 종목\n"
@@ -3202,7 +3314,7 @@ def send_pf_messages(krx_stock, base_date, source_label, picked_inst):
             now = dt.datetime.now(KST).strftime("%Y-%m-%d %H:%M")
             for a, b in ((0, 20), (20, 40)):
                 chunk = picked[a:b]
-                if not chunk:
+                if not chunk or (TOP_FORMAT == "image" and a in TOP40_SENT_PAGES):
                     continue
                 header = (f"🏛 <b>연기금 순매수 금액 TOP {TOP_N}</b> ({a + 1}~{a + len(chunk)}위)\n"
                           f"🕘 {now}  |  📅 기준일 {esc(base_date)}\n🗂 출처: {esc(source_label)}\n{fresh_line()}")
@@ -3672,7 +3784,7 @@ def run_probe():
 
 
 # ---------------------------------------------------------------- 실행
-# 저녁 main은 GitHub Actions 예약 시각(17:00)에 KRX 조회·계산을 시작하며,
+# 저녁 main은 GitHub Actions 예약 시각(17:07)에 KRX 조회·계산을 시작하며,
 # 모든 계산이 완료되면 시각 대기 없이 즉시 텔레그램 결과를 전송한다.
 # 장중 intraday는 기존 11:30 실행을 유지한다.
 
@@ -3755,7 +3867,7 @@ def scan_krx():
     print("[KRX] 검사 종목 수:", len(data))
 
     results, nodata, base_dates = [], 0, []
-    top_rows = krx_top_rows() or {code: (code, d21) for code, d21 in data.items()}  # TOP 40 현황판용
+    top_rows = krx_top_rows() or {}  # KRX 실제 금액 부재 시 추정치로 TOP40 위장하지 않음
     for code, d21 in data.items():
         try:
             r, status, last = analyze_rows(code, code, d21)
@@ -3816,7 +3928,7 @@ def main():
     if out is None:
         record_freshness(now, "-", [], 0, 0, 0, "fail", t0)
         send_plain(fail_message("모든 데이터 출처에서 수집에 실패했습니다."))
-        return
+        raise RuntimeError("KRX 자료 수집 실패: GitHub Actions 상태를 실패로 기록합니다")
 
     results, total, nodata = out["results"], out["total"], out["nodata"]
     base_dates = out["base_dates"]
@@ -3828,6 +3940,12 @@ def main():
         NOTES_EXTRA["provisional"] = "기관 순매수금액은 20시 최종 확정 전 잠정 자료로 이후 변경될 수 있습니다"
     if FRESH.get("lag", 0) > 0:
         print(f"⚠ 최신 수급 미반영: 예상 {FRESH['expected']} / 실제 {FRESH['base']} ({FRESH['lag']}거래일)")
+    # 기준 거래일이 기대와 다르면 정상 검색 결과처럼 기록하거나 전송하지 않는다.
+    if base_date != FRESH.get("expected"):
+        record_freshness(now, label, base_dates, total, nodata, len(results), "stale", t0)
+        send_plain(f"⚠ KRX 기준일 불일치: 예상 {FRESH.get('expected')} / 실제 {base_date}. "
+                   "이전 거래일 자료를 오늘 검색 결과로 보내지 않았습니다.")
+        raise RuntimeError("KRX 기준일 불일치: 오래된 검색 결과 전송 차단")
 
     # 후보 종목에만 60일선 분석 (요청 수를 아끼기 위해)
     print(f"60일선 분석: {len(results)}종목")
@@ -3844,24 +3962,31 @@ def main():
     print("⭐ 눌림목 후보:", sum(1 for r in results if r["pullback"]), "종목 / ↗ 반등 시도:",
           sum(1 for r in results if r["pullback_rebound"]), "종목")
 
-    # 마지막 정상 검색의 전종목 목록을 독립 스냅샷에 저장. 동일 날짜 재실행하면 마지막 결과로 교체.
-    # alerts.csv의 이전 검색 종목은 성과 분석용으로 보존하고 장중 후보에는 섞지 않는다.
-    save_evening_snapshot(results, base_date, now, label)
+    # 전송 성공 여부와 검색 성공 여부를 분리한다.
+    print("KRX 조회·분석 완료 — 텔레그램 즉시 전송 시작:", dt.datetime.now(KST).strftime("%H:%M:%S"))
+    try:
+        condition_delivery_ok = bool(send_condition_messages(results, total, nodata, base_date, label))
+    except Exception as exc:
+        print("조건표 전송 중 오류:", type(exc).__name__, _tg_error(exc))
+        condition_delivery_ok = False
 
-    # 검색 신호 히스토리는 기존처럼 누적한다.
-    # 과거 종목의 5/10/20일 수익률 갱신은 API 조회가 오래 걸릴 수 있으므로
-    # Telegram 전송 뒤로 이동하여 저녁 알림이 늦어지는 것을 방지한다.
+    if not condition_delivery_ok:
+        record_freshness(now, label, base_dates, total, nodata, len(results), "send_fail", t0)
+        raise RuntimeError("조건표 사진 및 문자 전송 실패: 검색 성공과 전송 성공을 구분합니다")
+
+    snapshot_ok = save_evening_snapshot(results, base_date, now, label)
+    if not snapshot_ok:
+        print("⚠ 스냅샷 갱신 실패/보류: 기존 정상 목록 보존")
     try:
         hist = load_history()
         hist = record_history(hist, results)
         save_history(hist)
-    except Exception as e:
-        print("검색 결과 기록 오류:", e)
-
-    record_freshness(now, label, base_dates, total, nodata, len(results), "ok", t0)
-    # 19:00까지 대기하지 않고, 검색·60일선 분석·당일 기록이 끝나면 바로 발송한다.
-    print("KRX 조회·분석 완료 — 텔레그램 즉시 전송 시작:", dt.datetime.now(KST).strftime("%H:%M:%S"))
-    send_condition_messages(results, total, nodata, base_date, label)
+    except Exception as exc:
+        print("검색 결과 이력 보존을 위해 저장 중단:", type(exc).__name__, _tg_error(exc))
+        record_freshness(now, label, base_dates, total, nodata, len(results), "history_fail", t0)
+        raise
+    record_freshness(now, label, base_dates, total, nodata, len(results),
+                     "condition_sent" if snapshot_ok else "condition_sent_snapshot_not_updated", t0)
     try:
         send_weekly_tech_guide(now, base_date)
     except Exception as e:
@@ -3886,10 +4011,10 @@ def main():
                 tg_send_long(perf_msg, use_html=True)
     except Exception as e:
         print("성과 기록 처리 오류:", e)
-    # 기존 17:30 검색 결과·기관/연기금 현황판 발송이 끝난 다음에만 금요일 보고를 보낸다.
+    # 조건표·기관/연기금 현황판 발송 후 누락된 최신 주간 보고도 복구한다.
     # 성과 조회에 실패하더라도 이 부분은 기존 검색 알림을 막지 않도록 별도로 보호한다.
     try:
-        if SEND_WEEKLY_PERFORMANCE and now.weekday() == 4:
+        if SEND_WEEKLY_PERFORMANCE:
             send_friday_performance(load_history(), now, base_date)
     except Exception as e:
         print("금요일 성과 보고 처리 오류:", type(e).__name__, e)
