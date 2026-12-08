@@ -5,8 +5,8 @@ on:
     # GitHub BACKUP only. Primary schedules are configured externally.
     # Mon-Fri 11:47 Asia/Seoul (02:47 UTC): backup for intraday 11:30
     - cron: '47 2 * * 1-5'
-    # Mon-Fri 17:25 Asia/Seoul (08:25 UTC): backup for main 17:07
-    - cron: '25 8 * * 1-5'
+    # Mon-Fri 18:00 Asia/Seoul (09:00 UTC): backup for main 17:35
+    - cron: '0 9 * * 1-5'
 
   workflow_dispatch:
     inputs:
@@ -69,6 +69,7 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
         with:
+          ref: main
           persist-credentials: true
 
       - name: Setup Python
