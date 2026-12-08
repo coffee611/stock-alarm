@@ -2,17 +2,16 @@ name: Stock Alarm
 
 on:
   schedule:
-    # 매주 월~금 한국시간 11:30 (UTC 02:30)
-    - cron: '30 2 * * 1-5'
-
-    # 매주 월~금 한국시간 17:07 (UTC 08:07)
-    # KRX 조회 및 분석 완료 즉시 텔레그램 전송
-    - cron: '7 8 * * 1-5'
+    # GitHub BACKUP only. Primary schedules are configured externally.
+    # Mon-Fri 11:47 Asia/Seoul (02:47 UTC): backup for intraday 11:30
+    - cron: '47 2 * * 1-5'
+    # Mon-Fri 17:25 Asia/Seoul (08:25 UTC): backup for main 17:07
+    - cron: '25 8 * * 1-5'
 
   workflow_dispatch:
     inputs:
       mode:
-        description: '실행 모드'
+        description: 'Execution mode'
         type: choice
         required: true
         default: probe
@@ -20,7 +19,6 @@ on:
           - probe
           - main
           - intraday
-
       data_source:
         description: 'auto / krx / naver / naver_first'
         type: choice
@@ -31,12 +29,19 @@ on:
           - krx
           - naver
           - naver_first
-
       force:
-        description: '휴장/전송시각 점검 생략 (수동 테스트용)'
+        description: 'Manual only: bypass closed-market check'
         type: boolean
         required: false
         default: false
+      trigger_source:
+        description: 'manual = user / external = approved scheduler'
+        type: choice
+        required: true
+        default: manual
+        options:
+          - manual
+          - external
 
 permissions:
   contents: write
@@ -49,7 +54,6 @@ jobs:
   stock-alarm:
     runs-on: ubuntu-latest
     timeout-minutes: 120
-
     env:
       TZ: Asia/Seoul
       TG_TOKEN: ${{ secrets.TG_TOKEN }}
@@ -57,7 +61,9 @@ jobs:
       KRX_ID: ${{ secrets.KRX_ID }}
       KRX_PW: ${{ secrets.KRX_PW }}
       DATA_SOURCE: ${{ github.event_name == 'workflow_dispatch' && inputs.data_source || 'auto' }}
-      FORCE: ${{ github.event_name == 'workflow_dispatch' && inputs.force && 'true' || 'false' }}
+      FORCE: ${{ github.event_name == 'workflow_dispatch' && inputs.trigger_source != 'external' && inputs.force && 'true' || 'false' }}
+      AUTO_TRIGGER: ${{ github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && inputs.trigger_source == 'external') }}
+      TRIGGER_SOURCE: ${{ github.event_name == 'schedule' && 'github_backup' || (inputs.trigger_source == 'external' && 'external' || 'manual') }}
 
     steps:
       - name: Checkout repository
@@ -71,12 +77,6 @@ jobs:
           python-version: '3.11'
           cache: pip
 
-      - name: Install Korean fonts
-        run: sudo apt-get update -qq && sudo apt-get install -y -qq fonts-nanum fonts-noto-cjk
-
-      - name: Install dependencies
-        run: python -m pip install -r requirements.txt
-
       - name: Select run mode
         shell: bash
         env:
@@ -86,13 +86,28 @@ jobs:
         run: |
           if [ "$EVENT_NAME" = "workflow_dispatch" ]; then
             echo "MODE=${MANUAL_MODE:-probe}" >> "$GITHUB_ENV"
-          elif [ "$EVENT_SCHEDULE" = '30 2 * * 1-5' ]; then
+          elif [ "$EVENT_SCHEDULE" = '47 2 * * 1-5' ]; then
             echo 'MODE=intraday' >> "$GITHUB_ENV"
           else
             echo 'MODE=main' >> "$GITHUB_ENV"
           fi
+          echo "Event=$EVENT_NAME / schedule=$EVENT_SCHEDULE"
+
+      - name: Check schedule timing and duplicate deliveries
+        id: gate
+        shell: bash
+        run: python stock-alarm/schedule_gate.py
+
+      - name: Install Korean fonts
+        if: steps.gate.outputs.proceed == 'true'
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq fonts-nanum fonts-noto-cjk
+
+      - name: Install dependencies
+        if: steps.gate.outputs.proceed == 'true'
+        run: python -m pip install -r requirements.txt
 
       - name: Run Stock Alarm
+        if: steps.gate.outputs.proceed == 'true'
         shell: bash
         run: |
           if [ -f stock-alarm/stock_alarm.py ]; then
@@ -105,7 +120,7 @@ jobs:
           fi
 
       - name: Commit history files
-        if: always()
+        if: always() && steps.gate.outputs.proceed == 'true'
         shell: bash
         run: |
           if [ -d history ]; then
