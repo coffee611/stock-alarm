@@ -3663,8 +3663,8 @@ def run_intraday():
         return
     if cand.empty:
         print(f"장중 점검: 전날 마지막 정상 검색 후보 0종목 (기준일 {last}, 실행 {run_at})")
-        send_plain(f"⏱ 장중 점검: {last} 마지막 정상 검색(실행 {run_at})의 후보는 0종목입니다.")
-        return
+        return bool(tg_send(f"⏱ 장중 점검: {last} 마지막 정상 검색(실행 {run_at})의 후보는 0종목입니다.",
+                            use_html=False))
     cand = cand.sort_values(["n_conds", "inst_amt"], ascending=False)
     codes = list(cand["code"])
     print(f"장중 점검: 전날 마지막 정상 검색 후보 {len(codes)}종목 "
@@ -3687,6 +3687,7 @@ def run_intraday():
     batch = 20  # 표 1장당 20종목; 전체 후보를 제한 없이 페이지로 나눠 발송
     total_pages = (len(rows) + batch - 1) // batch
     failures = []
+    all_pages_sent = True
     for page in range(total_pages):
         start = page * batch
         part = rows[start:start + batch]
@@ -3705,9 +3706,12 @@ def run_intraday():
             ch = f"{r['chg']:+.1f}%" if r["chg"] is not None else "–"
             blocks.append(f"<b>{i}. {esc(r['name'])}</b> {r['price']:,.0f}원 ({ch}) · "
                           f"{esc(r['state'])} · 거래대금 속도 {pv}")
-        send_blocks(page_caption, blocks, "※ 장중 값은 확정 자료가 아니며 매수 추천이 아닙니다.")
+        if not send_blocks(page_caption, blocks, "※ 장중 값은 확정 자료가 아니며 매수 추천이 아닙니다."):
+            all_pages_sent = False
+            print(f"장중 점검 {page + 1}/{total_pages}: 사진과 문자 전송 모두 실패")
         failures.append(page + 1)
     print(f"장중 점검 전종목 전송 처리: {len(rows)}종목 / {total_pages}페이지 / 문자 대체 {len(failures)}페이지")
+    return all_pages_sent  # all pages delivered by photo or text replacement
 
 
 # ---------------------------------------------------------------- 도착 점검 (네이버/KRX 에 당일 수급이 도착했는지)
@@ -4320,11 +4324,22 @@ def scan_krx():
 
 
 def main():
+    # Check automatic-run time window & success marker again at actual Python start,
+    # as setup steps can take minutes after the cheap workflow preflight.
+    from schedule_gate import allowed as schedule_allowed, mark_success as mark_schedule_success
+    auto_run = os.environ.get("AUTO_TRIGGER", "false").lower() == "true"
+    if auto_run:
+        permitted, message = schedule_allowed(MODE)
+        print("[예약보호]", message)
+        if not permitted:
+            return
     if MODE == "probe":
         run_probe()
         return
     if MODE == "intraday":
-        run_intraday()
+        intraday_ok = run_intraday()
+        if auto_run and intraday_ok is True:
+            mark_schedule_success("intraday", dt.datetime.now(KST).date().isoformat())
         return
     t0 = time.time()
     now = dt.datetime.now(KST)
@@ -4452,6 +4467,8 @@ def main():
     except Exception as e:
         print("금요일 성과 보고 처리 오류:", type(e).__name__, e)
     print("완료. 해당 종목:", len(results))
+    if auto_run:
+        mark_schedule_success("main", base_date)
 
 
 if __name__ == "__main__":
