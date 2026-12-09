@@ -2,11 +2,10 @@ name: Stock Alarm
 
 on:
   schedule:
-    # GitHub BACKUP only. Primary schedules are configured externally.
-    # Mon-Fri 11:47 Asia/Seoul (02:47 UTC): backup for intraday 11:30
+    # Morning backup 11:47 KST
     - cron: '47 2 * * 1-5'
-    # Mon-Fri 18:00 Asia/Seoul (09:00 UTC): backup for main 17:35
-    - cron: '0 9 * * 1-5'
+    # Evening backup 19:00 KST
+    - cron: '0 10 * * 1-5'
 
   workflow_dispatch:
     inputs:
