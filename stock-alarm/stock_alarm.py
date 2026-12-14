@@ -81,6 +81,9 @@ SIM_VERSION = "sim_v1_nextopen_20261206"
 SIGNAL_EVENT_PATH = "history/signal_events.csv"
 SIGNAL_OUTCOME_PATH = "history/signal_outcomes.csv"
 PAPER_TRADE_PATH = "history/paper_trades.csv"
+PAPER_V2_VERSION = "sim_v2_signalclose_1840_20261214"
+PAPER_V2_PATH = "history/paper_trades_v2.csv"
+PAPER_V2_START = "2026-12-14"  # 과거 신호 소급 진입 금지
 SIGNAL_SUMMARY_PATH = "history/signal_summary.csv"
 # 검증되지 않은 탐색 규칙: 2조건 이상 + 상승 60일선, 또는 명시적 눌림목 반등
 SIGNAL_ENTRY_MIN_HITS = 2
@@ -3818,6 +3821,7 @@ SIM_PAPER_COLS = ["event_id", "base_date", "code", "name", "sim_version", "statu
                   "entry_date", "entry_price", "shares", "notional_krw", "exit_date", "exit_price",
                   "exit_reason", "gross_pct", "net_pct", "max_favorable_pct", "max_adverse_pct",
                   "latest_close", "last_price_date", "unrealized_pct", "risk_notice_date", "exit_notice_sent", "skip_reason"]
+SIM_PAPER_V2_COLS = SIM_PAPER_COLS + ["price_basis", "first_gap_pct", "first_day_close_pct"]
 SIM_SUMMARY_COLS = ["asof", "sim_version", "signal_type", "segment_type", "segment", "n_signals",
                     "n_ret1", "avg_ret1_pct", "n_ret3", "avg_ret3_pct",
                     "n_ret5", "avg_ret5_pct", "win5_pct", "avg_mfe5_pct", "avg_mae5_pct",
@@ -3905,8 +3909,8 @@ def sim_calendar(stock, begin, asof):
                                                   asof.strftime("%Y%m%d"), ticker)
             if raw is not None and not raw.empty:
                 dates = sorted({pd.Timestamp(d).strftime("%Y-%m-%d") for d in raw.index})
-                # 평일 17시 실행: 당일 자료는 잠정이라 전일까지만 허용.
-                # 월요일의 직전 달력일은 일요일이어도 금요일 최종 자료를 사용.
+                # 조회 기준일 이하 실제 거래일만 사용. 당일 일봉이 없으면 로그에서 확인.
+                dates = [d for d in dates if d <= asof.isoformat()]
                 if dates and 0 <= (asof - dt.date.fromisoformat(dates[-1])).days <= 5:
                     return dates
         except Exception as exc:
@@ -3915,7 +3919,7 @@ def sim_calendar(stock, begin, asof):
 
 
 def sim_candles(stock, code, begin, asof):
-    """KRX 확정된 시가/고가/저가/종가. 0원·누락/비정상 가격은 사용하지 않음."""
+    """KRX 조회 시점의 OHLC. 당일 확정 여부/20시 최종 체결가는 보장하지 않음."""
     try:
         raw = stock.get_market_ohlcv_by_date(begin.strftime("%Y%m%d"),
                                               asof.strftime("%Y%m%d"), code)
@@ -3926,7 +3930,9 @@ def sim_candles(stock, code, begin, asof):
             vals = tuple(sim_num(row[x]) for x in ("시가", "고가", "저가", "종가"))
             o, h, l, c = vals
             if all(np.isfinite(v) and v > 0 for v in vals) and l <= min(o, c) and h >= max(o, c) and l <= h:
-                ans[pd.Timestamp(d).strftime("%Y-%m-%d")] = vals
+                day = pd.Timestamp(d).strftime("%Y-%m-%d")
+                if day <= asof.isoformat():
+                    ans[day] = vals
         return ans
     except Exception as exc:
         print("[모의매매] OHLC 조회 보류:", code, type(exc).__name__, _tg_error(exc))
@@ -4013,52 +4019,70 @@ def sim_update_outcomes(outcomes, calendar, prices):
     return outcomes
 
 
-def sim_update_paper(paper, calendar, prices):
-    """가상 매매: 다음 거래일 시가 진입; 손절 우선, 익절, 10일 종료. 주문은 발생하지 않음."""
+def sim_update_paper(paper, calendar, prices, close_entry=False):
+    """기록된 진입가와 평가일을 보존하며 미평가 일봉만 순서대로 처리한다."""
     pos = {day: i for i, day in enumerate(calendar)}
     for ix, row in paper.iterrows():
         if row["status"] not in ("진입 대기", "보유중"):
             continue
+        code = row["code"]
+        candles = prices.get(code, {})
         i0 = pos.get(row["base_date"])
-        if i0 is None or i0 + 1 >= len(calendar):
-            continue
-        candles = prices.get(row["code"], {})
-        entry_day = calendar[i0 + 1]
-        if entry_day not in candles:
+        if i0 is None:
+            print("[모의매매] 신호일 거래일 미확보:", code, row["base_date"])
             continue
         if row["status"] == "진입 대기":
+            if close_entry:  # V2는 신호 당일에만 진입. 소급 진입 없음.
+                continue
+            if i0 + 1 >= len(calendar):
+                continue
+            entry_day = calendar[i0 + 1]
+            if entry_day not in candles:
+                print("[모의매매] 진입 일봉 미확보:", code, entry_day)
+                continue
             enter = candles[entry_day][0]
             shares = int(PAPER_NOTIONAL_KRW // enter)
             if shares < 1:
                 paper.at[ix, "status"] = "가상원금 초과 제외"
                 paper.at[ix, "skip_reason"] = "가상 원금으로 1주도 매수 불가"
                 continue
-            paper.at[ix, "entry_date"] = entry_day
-            paper.at[ix, "entry_price"] = round(enter, 4)
-            paper.at[ix, "shares"] = shares
-            paper.at[ix, "notional_krw"] = round(shares * enter, 2)
-            paper.at[ix, "status"] = "보유중"
+            for k, v in {"entry_date": entry_day, "entry_price": round(enter, 4),
+                         "shares": shares, "notional_krw": round(shares * enter, 2),
+                         "status": "보유중"}.items():
+                paper.at[ix, k] = v
         else:
+            entry_day = row["entry_date"]
             enter = sim_num(row["entry_price"])
             if not np.isfinite(enter) or enter <= 0:
                 raise RuntimeError("모의 포지션 진입가격 손상: " + str(row["event_id"]))
+        entry_idx = pos.get(entry_day)
+        if entry_idx is None or entry_idx != i0 + (0 if close_entry else 1):
+            print("[모의매매] 진입 거래일 불일치/미확보:", code, entry_day)
+            continue
+        first_idx = entry_idx + int(close_entry)  # V2는 매수 이전 당일 고가/저가 사용 금지
+        last_day = str(row.get("last_price_date", ""))
+        mfe = sim_num(row.get("max_favorable_pct"), 0.0)
+        mae = sim_num(row.get("max_adverse_pct"), 0.0)
         stop = enter * (1 - PAPER_STOP_PCT / 100)
         take = enter * (1 + PAPER_TAKE_PCT / 100)
-        highs, lows = [], []
-        for day_no, day in enumerate(calendar[i0 + 1:i0 + 1 + PAPER_MAX_HOLD_SESSIONS], 1):
-            if day not in candles:  # 거래정지/조회 누락이면 다음 일수로 건너뛰어 가상 청산하지 않음
-                break
+        for day_no, day in enumerate(calendar[first_idx:first_idx + PAPER_MAX_HOLD_SESSIONS], 1):
+            if last_day and day <= last_day:
+                continue
+            if day not in candles:
+                print("[모의매매] 일봉 누락, 이후 평가 보류:", code, day)
+                break  # 누락일 청산 여부 확인 전에는 이후 날짜로 건너뛰지 않음
             op, hi, lo, cl = candles[day]
-            highs.append(hi)
-            lows.append(lo)
+            if close_entry and day_no == 1:
+                paper.at[ix, "first_gap_pct"] = round((op / enter - 1) * 100, 3)
+                paper.at[ix, "first_day_close_pct"] = round((cl / enter - 1) * 100, 3)
+            mfe = max(mfe, (hi / enter - 1) * 100)
+            mae = min(mae, (lo / enter - 1) * 100)
             paper.at[ix, "latest_close"] = cl
             paper.at[ix, "last_price_date"] = day
             paper.at[ix, "unrealized_pct"] = round((cl / enter - 1) * 100, 3)
-            paper.at[ix, "max_favorable_pct"] = round((max(highs) / enter - 1) * 100, 3)
-            paper.at[ix, "max_adverse_pct"] = round((min(lows) / enter - 1) * 100, 3)
-            # 갭 하락/상승은 실제 시가로 계산. 동일 봉에 손절·익절 함께 도달하면 보수적으로 손절 우선.
-            exit_price = None
-            reason = ""
+            paper.at[ix, "max_favorable_pct"] = round(mfe, 3)
+            paper.at[ix, "max_adverse_pct"] = round(mae, 3)
+            exit_price, reason = None, ""
             if op <= stop:
                 exit_price, reason = op, "손절(갭하락)"
             elif op >= take:
@@ -4071,13 +4095,50 @@ def sim_update_paper(paper, calendar, prices):
                 exit_price, reason = cl, "기간만료"
             if exit_price is not None:
                 gross = (exit_price / enter - 1) * 100
-                paper.at[ix, "status"] = "모의청산"
-                paper.at[ix, "exit_date"] = day
-                paper.at[ix, "exit_price"] = round(exit_price, 4)
-                paper.at[ix, "exit_reason"] = reason
-                paper.at[ix, "gross_pct"] = round(gross, 3)
-                paper.at[ix, "net_pct"] = round(gross - PAPER_ROUNDTRIP_COST_PCT, 3)
+                for k, v in {"status": "모의청산", "exit_date": day,
+                             "exit_price": round(exit_price, 4), "exit_reason": reason,
+                             "gross_pct": round(gross, 3),
+                             "net_pct": round(gross - PAPER_ROUNDTRIP_COST_PCT, 3)}.items():
+                    paper.at[ix, k] = v
                 break
+    return paper
+
+
+def sim_add_v2_paper(events, paper, calendar, prices, base_date):
+    """신호일 조회 종가로만 진입하는 별도 실험. 가격 미확보 시 제외(소급 매수 금지)."""
+    existing = set(paper["event_id"])
+    active = set(paper.loc[paper["status"] == "보유중", "code"])
+    rows = []
+    for r in events.to_dict("records"):
+        code = r["code"]
+        eid = f"{PAPER_V2_VERSION}|{base_date}|{code}"
+        if eid in existing or r["signal_type"] != "진입 후보" or r["base_date"] != base_date:
+            continue
+        existing.add(eid)
+        d = {"event_id": eid, "base_date": base_date, "code": code, "name": r["name"],
+             "sim_version": PAPER_V2_VERSION, "exit_notice_sent": "N",
+             "price_basis": "KRX_저녁실행_조회종가_20시최종체결가아님"}
+        candle = prices.get(code, {}).get(base_date) if base_date in calendar else None
+        if code in active:
+            d.update(status="중복진입 제외", skip_reason="동일종목 기존 V2 포지션 보유")
+        elif candle is None:
+            d.update(status="가격 미확보 제외", skip_reason="신호 당일 OHLC 미확보 또는 조회 한도")
+            print("[모의매매 V2] 당일 진입 제외:", code, base_date)
+        else:
+            enter = candle[3]
+            shares = int(PAPER_NOTIONAL_KRW // enter)
+            if shares < 1:
+                d.update(status="가상원금 초과 제외", skip_reason="가상 원금으로 1주도 매수 불가")
+            else:
+                d.update(status="보유중", entry_date=base_date, entry_price=round(enter, 4),
+                         shares=shares, notional_krw=round(shares * enter, 2),
+                         latest_close=enter, last_price_date=base_date, unrealized_pct=0.0,
+                         max_favorable_pct=0.0, max_adverse_pct=0.0)
+                active.add(code)
+        rows.append(d)
+    if rows:
+        additions = pd.DataFrame(rows, columns=SIM_PAPER_V2_COLS).fillna("")
+        paper = additions if paper.empty else pd.concat([paper, additions], ignore_index=True).fillna("")
     return paper
 
 
@@ -4115,7 +4176,7 @@ def sim_make_summary(events, outcomes, paper, asof):
     return pd.DataFrame(rows, columns=SIM_SUMMARY_COLS)
 
 
-def sim_notify(events, paper, now_date):
+def sim_notify(events, paper, now_date, version_label="V1"):
     """성공한 텔레그램 알림에만 알림 상태 기록. 자동매매/주문은 일절 없음."""
     unnotified = events.index[events["alert_sent"] != "Y"]
     if len(unnotified):
@@ -4129,7 +4190,7 @@ def sim_notify(events, paper, now_date):
             lines.append(f"• <b>{esc(r['name'])}</b> ({esc(r['code'])}) · 조건 {esc(r['conds'])}"
                          f" / 신호종가 {sim_num(r['signal_close'],0):,.0f}원"
                          f" / {esc(r['reason'])}")
-        lines.append("가상 진입: 다음 거래일 시가 · 손절 -7% / 익절 +12% / 최대 10일")
+        lines.append("가상 진입: V1 익일 시가 / V2 신호일 조회 종가 · 손절 -7% / 익절 +12% / 최대 10일")
         if tg_send_long("\n".join(lines), use_html=True):
             events.loc[unnotified, "alert_sent"] = "Y"
         else:
@@ -4137,79 +4198,91 @@ def sim_notify(events, paper, now_date):
     notify_exit = paper.index[(paper["status"] == "모의청산") & (paper["exit_notice_sent"] != "Y")]
     for ix in notify_exit:
         r = paper.loc[ix]
-        msg = (f"📊 <b>가상 청산(실제 주문 아님)</b>\n{esc(r['name'])} ({r['code']})"
+        msg = (f"📊 <b>가상 청산 {version_label}(실제 주문 아님)</b>\n{esc(r['name'])} ({r['code']})"
                f"\n{esc(r['exit_date'])} · {esc(r['exit_reason'])}"
                f"\n가상 매매 수익률 {sim_num(r['net_pct'],0):+.2f}% (임의 비용 {PAPER_ROUNDTRIP_COST_PCT:.2f}%p 반영)")
         if tg_send(msg, use_html=True):
             paper.at[ix, "exit_notice_sent"] = "Y"
-    # 장중 실시간 손절 알림이 아니라, 저녁 확정 OHLC 갱신 후 하루 1회 주의 알림.
+    # 장중 실시간 알림이 아니라, 저녁 조회 OHLC 기준 하루 1회 주의 알림.
     for ix, r in paper.loc[paper["status"] == "보유중"].iterrows():
         pnl = sim_num(r["unrealized_pct"])
         if (np.isfinite(pnl) and pnl <= -PAPER_WATCH_PCT and r.get("last_price_date", "")
                 and r["risk_notice_date"] != r["last_price_date"]):
-            msg = (f"⚠ <b>모의 보유 매도 주의</b>\n{esc(r['name'])} ({r['code']})"
+            msg = (f"⚠ <b>모의 보유 매도 주의 {version_label}</b>\n{esc(r['name'])} ({r['code']})"
                    f"\n모의 평가손익 {pnl:+.2f}%, 실제 매도 주문 없음")
             if tg_send(msg, use_html=True):
                 paper.at[ix, "risk_notice_date"] = r["last_price_date"]
 
 
 def process_virtual_signals(results, base_date, krx_stock, now):
-    """분석/알림/모의매매만. 신호는 신호일 종가 후 생성, 다음 거래일 시가부터 추적."""
+    """기존 18:40 실행 내 V1/V2 독립 모의매매. 실제 주문 없음."""
     if krx_stock is None:
         print("[모의매매] KRX 조회기 없음: 모의매매 보류")
         return
     events = sim_read_csv(SIGNAL_EVENT_PATH, SIM_EVENT_COLS)
     outcomes = sim_read_csv(SIGNAL_OUTCOME_PATH, SIM_OUTCOME_COLS)
     paper = sim_read_csv(PAPER_TRADE_PATH, SIM_PAPER_COLS)
-    _ = sim_read_csv(SIGNAL_SUMMARY_PATH, SIM_SUMMARY_COLS)  # 손상된 요약 파일도 덮어쓰기 금지
+    paper2 = sim_read_csv(PAPER_V2_PATH, SIM_PAPER_V2_COLS)
+    _ = sim_read_csv(SIGNAL_SUMMARY_PATH, SIM_SUMMARY_COLS)
     events, new_rows = sim_new_events(results, events)
     outcomes = sim_add_missing_outcomes(events, outcomes)
-    # 기존 포지션의 전일 청산 여부 확인 후 새로운 가상진입 신호의 중복 여부를 판정한다.
-    # 신호일 자체는 확정되지 않은 장 마감 자료일 수 있음. 후속 성과·모의체결은 20시 이후 확정 일봉만 사용.
     asof = dt.date.fromisoformat(base_date)
-    if now.date() == asof and now.hour < 20:
-        asof -= dt.timedelta(days=1)
+    # 기존 장기 신호성과는 전일까지의 확정 자료 기준 유지. 모의매매만 당일 평가.
+    outcome_asof = asof - dt.timedelta(days=1) if now.date() == asof and now.hour < 20 else asof
     active = events.loc[events["base_date"] <= asof.isoformat()]
+    v2_today = events.loc[(events["base_date"] == base_date) & (events["signal_type"] == "진입 후보")]
+    if base_date < PAPER_V2_START or base_date != now.date().isoformat():
+        v2_today = v2_today.iloc[0:0]  # 과거/휴장일 수동 실행으로 V2 진입 금지
+    calendar, prices = [], {}
     if len(active):
         earliest = min(dt.date.fromisoformat(d) for d in active["base_date"])
-        # 과거 모든 시점 전체 재조회 대신 최근 최대 180일의 미완성 신호만 조회.
         begin = max(earliest - dt.timedelta(days=7), asof - dt.timedelta(days=180))
         calendar = sim_calendar(krx_stock, begin, asof)
-    else:
-        calendar = []
-    if active.size and not calendar:
-        print("[모의매매] KRX 거래일 확보 불가: 신호는 보존하고 성과·체결은 보류")
+    if not calendar and len(active):
+        print("[모의매매] 거래일 확보 불가: 성과·체결 보류")
     if calendar:
+        if calendar[-1] != base_date:
+            print(f"[모의매매] 당일 거래일 미확보: 요청 {base_date} / 실제 {calendar[-1]}")
         complete_ids = set(outcomes.loc[outcomes["ret20_pct"] != "", "event_id"])
         todo = events.loc[(~events["event_id"].isin(complete_ids)) &
                           (events["base_date"] < calendar[-1]), ["base_date", "code"]]
-        trade_codes = set(paper.loc[paper["status"].isin(["진입 대기", "보유중"]), "code"])
+        # 보유/진입 대기 먼저, 오늘 V2 신규 후보, 장기 성과 순으로 기존 조회 한도 공유.
         ordered = list(dict.fromkeys(list(paper.loc[paper["status"].isin(["진입 대기", "보유중"]), "code"]) +
-                                     list(todo.sort_values("base_date")["code"])))
+                                     list(paper2.loc[paper2["status"] == "보유중", "code"]) +
+                                     list(v2_today["code"]) + list(todo.sort_values("base_date")["code"])))
         limited = ordered[:PAPER_MAX_CODES_PER_RUN]
         if len(ordered) > len(limited):
-            print(f"[모의매매] 조회 제한: {len(limited)}/{len(ordered)}종목 (미처리 {len(ordered)-len(limited)}종목 다음 실행)")
-        prices = {}
+            print(f"[모의매매] 조회 제한: {len(limited)}/{len(ordered)}종목")
         for code in limited:
             bases = list(events.loc[events["code"] == code, "base_date"])
             min_date = max(min(dt.date.fromisoformat(d) for d in bases) - dt.timedelta(days=5), begin)
             prices[code] = sim_candles(krx_stock, code, min_date, asof)
-        outcomes = sim_update_outcomes(outcomes, calendar, prices)
+        confirmed_calendar = [d for d in calendar if d <= outcome_asof.isoformat()]
+        outcomes = sim_update_outcomes(outcomes, confirmed_calendar, prices)
         paper = sim_update_paper(paper, calendar, prices)
+        paper2 = sim_update_paper(paper2, calendar, prices, close_entry=True)
     paper = sim_add_pending_paper(events, paper)
+    paper2 = sim_add_v2_paper(v2_today, paper2, calendar, prices, base_date)
     summary = sim_make_summary(events, outcomes, paper, base_date)
-    # 누락/오류가 있는 CSV가 하나라도 있으면 위 읽기 시점에서 중단하며 원본 불변.
     sim_write_csv(SIGNAL_EVENT_PATH, events, SIM_EVENT_COLS)
     sim_write_csv(SIGNAL_OUTCOME_PATH, outcomes, SIM_OUTCOME_COLS)
     sim_write_csv(PAPER_TRADE_PATH, paper, SIM_PAPER_COLS)
+    sim_write_csv(PAPER_V2_PATH, paper2, SIM_PAPER_V2_COLS)
     sim_write_csv(SIGNAL_SUMMARY_PATH, summary, SIM_SUMMARY_COLS)
-    sim_notify(events, paper, now.date().isoformat())
-    # 실제 전송 성공한 건만 커밋 대상 이력에 추가.
+    sim_notify(events, paper, now.date().isoformat(), "V1")
+    sim_notify(events.iloc[0:0], paper2, now.date().isoformat(), "V2")
     sim_write_csv(SIGNAL_EVENT_PATH, events, SIM_EVENT_COLS)
     sim_write_csv(PAPER_TRADE_PATH, paper, SIM_PAPER_COLS)
+    sim_write_csv(PAPER_V2_PATH, paper2, SIM_PAPER_V2_COLS)
+    for label, trades in (("V1", paper), ("V2", paper2)):
+        for _, r in trades.loc[trades["status"] == "보유중"].iterrows():
+            print(f"[모의매매 {label}] {r['name']}({r['code']}) 평가일 {r['last_price_date']} / "
+                  f"종가 {r['latest_close']} / 평가수익률 {r['unrealized_pct']}%" +
+                  (" / 당일 미갱신" if r['last_price_date'] != base_date else ""))
+        print(f"[모의매매 {label}] 가상 보유 {int((trades['status']=='보유중').sum())} / "
+              f"가상 청산 {int((trades['status']=='모의청산').sum())} / 실제 주문 0")
     print(f"[모의매매] 신규 신호 {len(new_rows)} / 누적 신호 {len(events)} / "
-          f"가상 보유 {int((paper['status']=='보유중').sum())} / "
-          f"가상 청산 {int((paper['status']=='모의청산').sum())} / 실제 주문 0")
+          "당일 KRX 조회 일봉 사용(20시 최종 체결가 아님)")
 
 # ---------------------------------------------------------------- 실행
 # 저녁 main은 GitHub Actions 예약 시각(17:07)에 KRX 조회·계산을 시작하며,
