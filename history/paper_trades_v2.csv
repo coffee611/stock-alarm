@@ -1,0 +1,2 @@
+﻿event_id,base_date,code,name,sim_version,status,entry_date,entry_price,shares,notional_krw,exit_date,exit_price,exit_reason,gross_pct,net_pct,max_favorable_pct,max_adverse_pct,latest_close,last_price_date,unrealized_pct,risk_notice_date,exit_notice_sent,skip_reason,price_basis,first_gap_pct,first_day_close_pct
+sim_v2_signalclose_1840_20261214|2026-12-14|089860,2026-12-14,089860,롯데렌탈,sim_v2_signalclose_1840_20261214,보유중,2026-12-14,58200.0,17,989400.0,,,,,,0.0,0.0,58200.0,2026-12-14,0.0,,N,,KRX_저녁실행_조회종가_20시최종체결가아님,,
