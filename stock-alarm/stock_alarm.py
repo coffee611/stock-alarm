@@ -7,7 +7,7 @@
   - 종가/거래량/전체 거래대금/기관 순매수량/기관 순매수 거래대금
   - 저녁 조건①②③은 KRX 실제 기관 순매수 거래대금, 유동성 필터는 전체 거래대금으로 판정
 알림 : 조건 ①·②·③ 표 블록별로 묶어서 텔레그램 이미지 전송 (기관 순매수 큰 순, 실패 시 글자 메시지로 대체)
-저녁 : 한국시간 17:07 GitHub 예약 실행 → KRX 조회 → 검색 완료 즉시 전송 (대기 없음)
+저녁 : 한국시간 18:40 GitHub 예약 실행 → KRX 조회 → 검색 완료 즉시 전송 (대기 없음)
 추가 정보 : 박스 안 위치 / 급증일 가격 방향 / 60일선 방향 / 눌림목 후보·반등 시도
 성과 기록 : history/alerts.csv 에 알림 종목을 저장하고 5·10·20일 뒤 수익률을 자동 계산
 자료 신선도 : 매 실행마다 기준일/지연 여부를 history/freshness.csv 에 기록하고, 하루 이상 늦으면 알림에 경고 표시
@@ -85,7 +85,7 @@ PAPER_V2_VERSION = "sim_v2_signalclose_1840_20261214"
 PAPER_V2_PATH = "history/paper_trades_v2.csv"
 PAPER_V2_START = "2026-12-14"  # 과거 신호 소급 진입 금지
 SIGNAL_SUMMARY_PATH = "history/signal_summary.csv"
-# 검증되지 않은 탐색 규칙: 2조건 이상 + 상승 60일선, 또는 명시적 눌림목 반등
+# 검증되지 않은 탐색 규칙: 2조건 이상 + 상승·횡보 60일선, 또는 명시적 눌림목 반등
 SIGNAL_ENTRY_MIN_HITS = 2
 SIGNAL_ENTRY_MAX_BOX_POS = 85.0   # 상단 과열 가능성 실험용 제외
 PAPER_STOP_PCT = 7.0              # 모의 손절: -7%
@@ -3863,15 +3863,58 @@ def sim_event_id(base, code):
     return f"{SIM_VERSION}|{base}|{str(code).zfill(6)}"
 
 
+SIM_GROUPS = {"상승": "A 상승", "횡보": "B 횡보"}
+SIM_GROUP_PATH = "history/paper_group_summary.csv"
+
+
 def sim_choose_signal(result):
-    """실험용 진입 후보. 검증된 투자 전략이 아니며 기존 검색에는 영향 없음."""
+    """C안. 기존 반등 예외를 별도로 유지하고 한 신호는 한 그룹에만 귀속."""
     if result.get("pullback_rebound"):
         return "진입 후보", "눌림목 후 반등 조건 충족(실험)"
-    if (len(result.get("hits", [])) >= SIGNAL_ENTRY_MIN_HITS
-            and result.get("ma_label") == "상승"
-            and sim_num(result.get("box_pos"), 999) <= SIGNAL_ENTRY_MAX_BOX_POS):
-        return "진입 후보", "기관 2조건 이상 + 60일선 상승 + 박스 상단 과열 제한(실험)"
+    label = result.get("ma_label")
+    if (len(set(result.get("hits") or [])) >= SIGNAL_ENTRY_MIN_HITS
+            and label in SIM_GROUPS
+            and 0 <= sim_num(result.get("box_pos")) <= SIGNAL_ENTRY_MAX_BOX_POS):
+        return "진입 후보", (f"{SIM_GROUPS[label]} · 기관 {SIGNAL_ENTRY_MIN_HITS}조건 이상"
+                         f" + 60일선 {label} + 박스 위치 {SIGNAL_ENTRY_MAX_BOX_POS:g}% 이하")
     return "관심", "기관 수급 조건 충족, 추가 진입 확인 대기"
+
+
+def sim_group_report(events, paper, paper2, asof):
+    """최초 신호일/종목으로 그룹을 복원. 과거 관심 신호는 재분류하지 않는다."""
+    lookup = {}
+    for e in events.loc[events["signal_type"] == "진입 후보"].to_dict("records"):
+        group = ("눌림목 반등" if "눌림목" in str(e["reason"])
+                 else SIM_GROUPS.get(e["ma_label"], "미분류"))
+        lookup[(e["base_date"], e["code"])] = group
+    records = []
+    for version, trades in (("V1", paper), ("V2", paper2)):
+        trades["entry_group"] = [lookup.get(k, "미분류") for k in
+                                 zip(trades["base_date"], trades["code"])]
+        groups = list(SIM_GROUPS.values()) + ["눌림목 반등"]
+        if "미분류" in trades["entry_group"].values:
+            groups.append("미분류")
+        for group in groups:
+            g = trades.loc[trades["entry_group"] == group]
+            held = g.loc[g["status"] == "보유중"]
+            valid = held.loc[held["last_price_date"] == asof]
+            closed = g.loc[g["status"] == "모의청산"]
+            net = pd.to_numeric(closed["net_pct"], errors="coerce").dropna()
+            cost = pd.to_numeric(valid["notional_krw"], errors="coerce")
+            value = (pd.to_numeric(valid["latest_close"], errors="coerce") *
+                     pd.to_numeric(valid["shares"], errors="coerce"))
+            ret = ""
+            if len(valid) and cost.gt(0).all() and value.gt(0).all():
+                ret = round((value.sum()/cost.sum()-1)*100, 3)
+            records.append({"기준일": asof, "방식": version, "진입그룹": group,
+                            "진입대기": int((g["status"]=="진입 대기").sum()),
+                            "보유": len(held), "당일미갱신": len(held)-len(valid),
+                            "당일갱신보유_평가수익률_pct_비용전": ret,
+                            "누적청산": len(closed),
+                            "청산평균순수익률_pct": round(net.mean(),3) if len(net) else "",
+                            "청산승률_pct": round(100*(net>0).mean(),2) if len(net) else "",
+                            "중복제외": int((g["status"]=="중복진입 제외").sum())})
+    return pd.DataFrame(records)
 
 
 def sim_new_events(results, existing):
@@ -4199,7 +4242,7 @@ def sim_notify(events, paper, now_date, version_label="V1"):
     for ix in notify_exit:
         r = paper.loc[ix]
         msg = (f"📊 <b>가상 청산 {version_label}(실제 주문 아님)</b>\n{esc(r['name'])} ({r['code']})"
-               f"\n{esc(r['exit_date'])} · {esc(r['exit_reason'])}"
+               f"\n{esc(r['exit_date'])} · {esc(r['exit_reason'])} · {esc(r['entry_group'])}"
                f"\n가상 매매 수익률 {sim_num(r['net_pct'],0):+.2f}% (임의 비용 {PAPER_ROUNDTRIP_COST_PCT:.2f}%p 반영)")
         if tg_send(msg, use_html=True):
             paper.at[ix, "exit_notice_sent"] = "Y"
@@ -4209,7 +4252,7 @@ def sim_notify(events, paper, now_date, version_label="V1"):
         if (np.isfinite(pnl) and pnl <= -PAPER_WATCH_PCT and r.get("last_price_date", "")
                 and r["risk_notice_date"] != r["last_price_date"]):
             msg = (f"⚠ <b>모의 보유 매도 주의 {version_label}</b>\n{esc(r['name'])} ({r['code']})"
-                   f"\n모의 평가손익 {pnl:+.2f}%, 실제 매도 주문 없음")
+                   f"\n {esc(r['entry_group'])} · 모의 평가손익 {pnl:+.2f}%, 실제 매도 주문 없음")
             if tg_send(msg, use_html=True):
                 paper.at[ix, "risk_notice_date"] = r["last_price_date"]
 
@@ -4224,7 +4267,10 @@ def process_virtual_signals(results, base_date, krx_stock, now):
     paper = sim_read_csv(PAPER_TRADE_PATH, SIM_PAPER_COLS)
     paper2 = sim_read_csv(PAPER_V2_PATH, SIM_PAPER_V2_COLS)
     _ = sim_read_csv(SIGNAL_SUMMARY_PATH, SIM_SUMMARY_COLS)
-    events, new_rows = sim_new_events(results, events)
+    # 다른 거래일에 뒤늦게 조회된 종목을 신규 신호로 소급 등록하지 않는다.
+    fresh = [r for r in results if r["date"] == base_date == now.date().isoformat()
+             and (now.hour, now.minute) >= (15, 30)]
+    events, new_rows = sim_new_events(fresh, events)
     outcomes = sim_add_missing_outcomes(events, outcomes)
     asof = dt.date.fromisoformat(base_date)
     # 기존 장기 신호성과는 전일까지의 확정 자료 기준 유지. 모의매매만 당일 평가.
@@ -4264,16 +4310,18 @@ def process_virtual_signals(results, base_date, krx_stock, now):
     paper = sim_add_pending_paper(events, paper)
     paper2 = sim_add_v2_paper(v2_today, paper2, calendar, prices, base_date)
     summary = sim_make_summary(events, outcomes, paper, base_date)
+    groups = sim_group_report(events, paper, paper2, base_date)
     sim_write_csv(SIGNAL_EVENT_PATH, events, SIM_EVENT_COLS)
     sim_write_csv(SIGNAL_OUTCOME_PATH, outcomes, SIM_OUTCOME_COLS)
-    sim_write_csv(PAPER_TRADE_PATH, paper, SIM_PAPER_COLS)
-    sim_write_csv(PAPER_V2_PATH, paper2, SIM_PAPER_V2_COLS)
+    sim_write_csv(PAPER_TRADE_PATH, paper, SIM_PAPER_COLS + ["entry_group"])
+    sim_write_csv(PAPER_V2_PATH, paper2, SIM_PAPER_V2_COLS + ["entry_group"])
     sim_write_csv(SIGNAL_SUMMARY_PATH, summary, SIM_SUMMARY_COLS)
+    sim_write_csv(SIM_GROUP_PATH, groups, list(groups.columns))
     sim_notify(events, paper, now.date().isoformat(), "V1")
     sim_notify(events.iloc[0:0], paper2, now.date().isoformat(), "V2")
     sim_write_csv(SIGNAL_EVENT_PATH, events, SIM_EVENT_COLS)
-    sim_write_csv(PAPER_TRADE_PATH, paper, SIM_PAPER_COLS)
-    sim_write_csv(PAPER_V2_PATH, paper2, SIM_PAPER_V2_COLS)
+    sim_write_csv(PAPER_TRADE_PATH, paper, SIM_PAPER_COLS + ["entry_group"])
+    sim_write_csv(PAPER_V2_PATH, paper2, SIM_PAPER_V2_COLS + ["entry_group"])
     for label, trades in (("V1", paper), ("V2", paper2)):
         for _, r in trades.loc[trades["status"] == "보유중"].iterrows():
             print(f"[모의매매 {label}] {r['name']}({r['code']}) 평가일 {r['last_price_date']} / "
@@ -4285,7 +4333,7 @@ def process_virtual_signals(results, base_date, krx_stock, now):
           "당일 KRX 조회 일봉 사용(20시 최종 체결가 아님)")
 
 # ---------------------------------------------------------------- 실행
-# 저녁 main은 GitHub Actions 예약 시각(17:07)에 KRX 조회·계산을 시작하며,
+# 저녁 main은 GitHub Actions 예약 시각(18:40)에 KRX 조회·계산을 시작하며,
 # 모든 계산이 완료되면 시각 대기 없이 즉시 텔레그램 결과를 전송한다.
 # 장중 intraday는 기존 11:30 실행을 유지한다.
 
