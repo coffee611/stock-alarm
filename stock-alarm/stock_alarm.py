@@ -141,7 +141,7 @@ THEME_BY_CODE = {
     "005930": "반도체", "000660": "반도체", "009150": "전자부품", "064400": "IT서비스·AI",
     "373220": "2차전지", "006400": "2차전지", "207940": "바이오",
     "068270": "바이오", "012450": "방산", "079550": "방산",
-    "267260": "방산·철도", "047810": "항공우주", "034020": "발전설비",
+    "267260": "전력기기", "047810": "항공우주", "034020": "발전설비",
     "015760": "전력", "010140": "조선", "009540": "조선",
     "329180": "조선", "035420": "인터넷·AI", "035720": "인터넷",
     "005380": "자동차", "000270": "자동차", "298040": "전력기기",
@@ -2724,39 +2724,120 @@ def load_font(size, bold=False):
     return None
 
 
+# KRX 업종을 얻지 못한 경우에만 사용하는 대표 테마 (공식 업종과 구분).
+TOP_FALLBACK = {
+    "012330":"자동차부품","066570":"전자·가전","402340":"투자지주","034730":"지주",
+    "039490":"증권","018260":"IT서비스","161390":"타이어","028260":"건설·상사",
+    "000700":"지주","071050":"금융지주","051910":"화학","010950":"정유",
+    "042700":"반도체장비","001450":"손해보험","032830":"생명보험","055550":"금융지주",
+    "016360":"증권","086280":"물류","226950":"바이오","036930":"반도체장비",
+    "017800":"승강기","010120":"전력기기","218410":"RF반도체","031980":"반도체장비",
+    "307950":"IT서비스","006800":"증권","082740":"선박엔진","095610":"반도체장비",
+    "064350":"방산·철도","011200":"해운","089860":"렌탈","005935":"반도체",
+    "005385":"자동차","005387":"자동차","005389":"자동차"
+}
+TOP_SECTOR_PATH = "history/top40_sector_cache.csv"
+TOP_AUDIT_PATH = "history/top40_sector_check.csv"
+
+
+def sector_key(value):
+    key = str(value).strip().upper()
+    if re.fullmatch(r"A[0-9A-Z]{6}", key):
+        key = key[1:]
+    if re.fullmatch(r"[0-9]{1,6}([.]0+)?", key):
+        key = key.split(".")[0].zfill(6)
+    return key if CODE_RE.fullmatch(key) and key != "000000" else ""
+
+
+def sector_rows(df):
+    if df is None or df.empty:
+        return {}
+    columns = {str(c).strip():c for c in df.columns}
+    label = next((columns[k] for k in ("업종명","업종","한글업종명","IDX_IND_NM","IND_NM") if k in columns), None)
+    code = next((columns[k] for k in ("종목코드","티커","단축코드","ISU_SRT_CD","ticker","code") if k in columns), None)
+    if label is None or (code is None and isinstance(df.index,pd.RangeIndex)):
+        print("[TOP40 업종] 열 확인 필요", list(columns))
+        return {}
+    keys = df[code] if code is not None else df.index
+    ans = {}
+    for k, v in zip(keys, df[label]):
+        k = sector_key(k)
+        name = str(v).strip()
+        if k and pd.notna(v) and name.lower() not in ("","0","-","미분류","nan","none","null") and not name.isdigit():
+            ans[k] = name
+    return ans
+
+
 def load_top40_sector_data(stock, base_date):
-    """KRX 공식 업종을 시장별 1회 조회. API 오류 시 기존 TOP40 검색·전송은 계속."""
-    stamp = str(base_date).replace("-", "")
-    if SECTOR_CACHE.get("base") == stamp:
+    if SECTOR_CACHE.get("base") == base_date:
         return
-    SECTOR_CACHE["base"] = stamp
+    SECTOR_CACHE.clear()
+    SECTOR_CACHE.update(base=base_date, dates={})
     SECTOR_BY_CODE.clear()
-    if stock is None:
-        return
-    get_sector = getattr(stock, "get_market_sector_classifications", None)
-    if get_sector is None:
-        print("[TOP40 업종] pykrx 업종 분류 함수 없음: 미분류로 표시")
-        return
-    for market in ("KOSPI", "KOSDAQ"):
-        try:
-            df = get_sector(stamp, market)
-            if df is None or df.empty or "업종명" not in df.columns:
-                print(f"[TOP40 업종] {market} 분류 자료 없음 또는 필드 변경")
-                continue
-            n = 0
-            for code, value in df["업종명"].items():
-                if pd.notna(value) and str(value).strip() and str(value).strip() not in ("0", "-"):
-                    SECTOR_BY_CODE[str(code).strip().zfill(6)] = str(value).strip()
-                    n += 1
-            print(f"[TOP40 업종] {market} {n}종목 분류 확인")
-        except Exception as exc:
-            print(f"[TOP40 업종] {market} 조회 실패 ({type(exc).__name__}) — 테마 사전 또는 미분류 표시")
+    day = dt.date.fromisoformat(base_date)
+    lookup = getattr(stock, "get_market_sector_classifications", None)
+    if lookup:
+        for market in ("KOSPI","KOSDAQ"):
+            for date in (day, prev_trading_day(day)):
+                try:
+                    values = sector_rows(lookup(date.strftime("%Y%m%d"), market))
+                    print("[TOP40 업종]", market, date, len(values), "건")
+                    if values:
+                        SECTOR_BY_CODE.update(values)
+                        SECTOR_CACHE["dates"].update(dict.fromkeys(values, date.isoformat()))
+                        break
+                except Exception as exc:
+                    print("[TOP40 업종]", market, date, type(exc).__name__)
+    else:
+        print("[TOP40 업종] pykrx 분류 함수 없음")
+    if os.path.isfile(TOP_SECTOR_PATH):
+        for r in pd.read_csv(TOP_SECTOR_PATH, dtype=str, keep_default_na=False).to_dict("records"):
+            key = sector_key(r["code"])
+            if key and r["sector"] and (day-dt.timedelta(days=30)).isoformat() <= r["date"] <= base_date:
+                if r["date"] > SECTOR_CACHE["dates"].get(key,""):
+                    SECTOR_BY_CODE[key] = r["sector"]
+                    SECTOR_CACHE["dates"][key] = r["date"]
+
+
+def sector_info(code):
+    k = sector_key(code)
+    if k in THEME_BY_CODE:
+        return THEME_BY_CODE[k], "대표테마", ""
+    if k in SECTOR_BY_CODE:
+        date = SECTOR_CACHE["dates"][k]
+        return SECTOR_BY_CODE[k], ("KRX" if date == SECTOR_CACHE["base"] else "KRX 이전자료"), date
+    if k in TOP_FALLBACK:
+        return TOP_FALLBACK[k], "보완테마", ""
+    return "미분류", "업종 자료 없음", ""
 
 
 def top40_sector_theme(code):
-    """수동 확인된 대표 테마, 그 밖에 KRX 업종명, 모두 없으면 미분류."""
-    key = str(code).strip().zfill(6)
-    return THEME_BY_CODE.get(key) or SECTOR_BY_CODE.get(key) or "미분류"
+    label, source, _ = sector_info(code)
+    return ("*" if source == "KRX 이전자료" else "") + label
+
+
+def check_top_sectors(stock, base_date, who, picked):
+    try:
+        load_top40_sector_data(stock, base_date)
+        rows = []
+        for code, name, _ in picked:
+            label, src, date = sector_info(code)
+            rows.append([base_date,who,sector_key(code),name,label,src,date])
+            if label == "미분류":
+                print("[TOP40 미분류]", who, code, name)
+        cols = ["date","table","code","name","sector","source","sector_date"]
+        current = pd.DataFrame(rows, columns=cols)
+        if os.path.isfile(TOP_AUDIT_PATH):
+            old = pd.read_csv(TOP_AUDIT_PATH,dtype=str,keep_default_na=False)
+            current = pd.concat([old,current],ignore_index=True).drop_duplicates(["date","table","code"],keep="last")
+        sim_write_csv(TOP_AUDIT_PATH,current,cols)
+        # 최근 상위 종목의 유효한 업종만 보관
+        cache = [[k,SECTOR_BY_CODE[k],SECTOR_CACHE["dates"][k]] for k in sorted(set(current["code"])) if k in SECTOR_BY_CODE]
+        if cache:
+            cols = ["code","sector","date"]
+            sim_write_csv(TOP_SECTOR_PATH,pd.DataFrame(cache,columns=cols),cols)
+    except Exception as exc:
+        print("[TOP40 업종] 분류/기록 오류, 표 전송 계속",_tg_error(exc))
 
 
 def top40_today_text(m):
@@ -2796,7 +2877,7 @@ def render_top40_image(chunk, start_rank, caps, base_date, source_label, actual=
                   else "순매수 수량×종가(추정)")
     notes = [
         f"당일 = 기준일({base_date}) 순매수금액 / {TOP_DAYS}일 누적 = {amt_source} / 시총 대비 = {TOP_DAYS}일 순매수금액 ÷ 시가총액",
-        "업종·테마 = 확인된 관심 테마 또는 KRX 업종명 / 조회되지 않는 경우 미분류",
+        "업종·테마 = 대표 테마 또는 KRX 업종명 (* 이전 자료, 최대 30일) / 미확인 시 미분류",
         (("20시 확정 전 잠정 자료, 금액 정정 가능" if NOTES_EXTRA.get("provisional")
           else "KRX 제공 자료 기준")
          + " / ETF·레버리지·스팩·리츠 제외 / 투자 판단과 책임은 본인에게 있습니다"),
@@ -3070,7 +3151,7 @@ def send_top40_messages(top_rows, base_date, source_label, krx_stock=None):
 
     for code, _, m in picked:
         m["today_amt"] = TOP_TODAY_EOK.get(str(code))
-    load_top40_sector_data(krx_stock, base_date)
+    check_top_sectors(krx_stock, base_date, "기관", picked)
     actual = bool(picked) and all(m.get("amt_act") for _, _, m in picked)
     cmp_txt = ""
     if actual:
@@ -3322,6 +3403,8 @@ def send_pf_messages(krx_stock, base_date, source_label, picked_inst):
         send_plain("⚠ 연기금 순매수 TOP 40: 연기금 자료를 받지 못했습니다.\n진단: " + (PF_ERR["msg"] or "원인 기록 없음"))
         return
     picked = pick_top_pf(krx_stock)
+    if picked:
+        check_top_sectors(krx_stock, base_date, "연기금", picked)
     if not picked:
         send_plain("🏛 연기금 순매수 TOP 40: 5일 순매수가 플러스인 종목이 없습니다")
         return
@@ -4219,6 +4302,62 @@ def sim_make_summary(events, outcomes, paper, asof):
     return pd.DataFrame(rows, columns=SIM_SUMMARY_COLS)
 
 
+def paper_daily_pages(day, v1, v2):
+    blocks = []
+    for label, df in (("V1 · 익일 시가", v1), ("V2 · 신호일 조회 종가", v2)):
+        held = df.loc[df.status == "보유중"]
+        pending = df.loc[df.status == "진입 대기"]
+        closed = df.loc[(df.status == "모의청산") & (df.exit_date == day)]
+        cost = profit = 0.0
+        details, missed = [], []
+        for r in held.to_dict("records"):
+            title = f"{r['name']} [{r.get('entry_group','')}]"
+            buy, close, qty = map(sim_num,(r["entry_price"], r["latest_close"], r["shares"]))
+            if r["last_price_date"] != day or not all(np.isfinite(n) and n > 0 for n in (buy,close,qty)):
+                missed.append(f"⚠ {title} 미갱신 · 마지막 평가 {r['last_price_date'] or '없음'}")
+                continue
+            pnl = (close-buy)*qty
+            cost += buy*qty
+            profit += pnl
+            pct = (close/buy-1)*100
+            tag = " · 신규" if r["entry_date"] == day else ""
+            details.append((pct, f"{title}{tag}\n{r['entry_date'][5:]} 매수 {buy:,.0f} → {close:,.0f}원 · {qty:,.0f}주\n{pct:+.2f}%  {pnl:+,.0f}원"))
+        header = f"■ {label}\n보유 {len(held)} · 대기 {len(pending)} · 오늘 청산 {len(closed)}"
+        if cost:
+            header += f"\n평가 {profit/cost*100:+.2f}%  {profit:+,.0f}원 (갱신 {len(details)}종목)"
+        if missed:
+            header += f"\n미갱신 {len(missed)}종목은 합산 제외"
+        blocks.append(header)
+        blocks.extend(label[:2]+" | "+msg for _,msg in sorted(details,reverse=True))
+        blocks.extend(label[:2]+" | "+msg for msg in missed)
+        for r in closed.to_dict("records"):
+            blocks.append(f"{label[:2]} 청산 · {r['name']} {r['exit_reason']} · 순수익률 {sim_num(r['net_pct']):+.2f}%")
+    prefix = f"📊 가상매매 수익 현황 · {day}\n보유는 매수 이후 비용 전, 청산은 비용 {PAPER_ROUNDTRIP_COST_PCT:.2f}%p 반영"
+    pages = []
+    page = prefix
+    for block in blocks:
+        if len((page+"\n\n"+block).encode("utf-16-le")) > 7400:
+            pages.append(page)
+            page = prefix
+        page += "\n\n"+block
+    return pages+[page]
+
+
+def send_paper_daily(day, v1, v2):
+    path = "history/paper_daily_delivery.csv"
+    cols = ["date","page"]
+    log = sim_read_csv(path,cols)
+    for i, page in enumerate(paper_daily_pages(day,v1,v2),1):
+        if ((log["date"] == day) & (log["page"].astype(str) == str(i))).any():
+            continue
+        if not tg_send(page, use_html=False):
+            print("[모의매매] 일일 수익 현황 발송 실패",day,i)
+            return False
+        log.loc[len(log)] = [day,str(i)]
+        sim_write_csv(path,log,cols)
+    return True
+
+
 def sim_notify(events, paper, now_date, version_label="V1"):
     """성공한 텔레그램 알림에만 알림 상태 기록. 자동매매/주문은 일절 없음."""
     unnotified = events.index[events["alert_sent"] != "Y"]
@@ -4322,6 +4461,11 @@ def process_virtual_signals(results, base_date, krx_stock, now):
     sim_write_csv(SIGNAL_EVENT_PATH, events, SIM_EVENT_COLS)
     sim_write_csv(PAPER_TRADE_PATH, paper, SIM_PAPER_COLS + ["entry_group"])
     sim_write_csv(PAPER_V2_PATH, paper2, SIM_PAPER_V2_COLS + ["entry_group"])
+    if base_date == now.date().isoformat() and now.hour >= 16:
+        try:
+            send_paper_daily(base_date, paper, paper2)
+        except Exception as exc:
+            print("[모의매매] 일일 보고 오류", _tg_error(exc))
     for label, trades in (("V1", paper), ("V2", paper2)):
         for _, r in trades.loc[trades["status"] == "보유중"].iterrows():
             print(f"[모의매매 {label}] {r['name']}({r['code']}) 평가일 {r['last_price_date']} / "
